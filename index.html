@@ -1,0 +1,2638 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, orientation=landscape"/>
+<title>MedWiki</title>
+<link rel="manifest" href="/MedWiki/manifest.json"/>
+<meta name="theme-color" content="#d4a017"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-title" content="MedWiki"/>
+<link rel="apple-touch-icon" href="icon-192.png"/>
+
+<!-- v14 -->
+<!-- React -->
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<!-- Babel for JSX -->
+<script src="https://unpkg.com/@babel/standalone@7.23.10/babel.min.js"></script>
+
+<!-- Firebase - loaded directly, always available -->
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
+<script>
+  firebase.initializeApp({
+    apiKey: "AIzaSyBmWDaNqPTxYGLYw1ttuuNt9-cKuLfT2wM",
+    authDomain: "medwiki-d9836.firebaseapp.com",
+    projectId: "medwiki-d9836",
+    storageBucket: "medwiki-d9836.firebasestorage.app",
+    messagingSenderId: "551783854741",
+    appId: "1:551783854741:web:189e7978e6a61bb635a19c",
+  });
+  const _auth = firebase.auth();
+  const _db   = firebase.firestore();
+  _auth.setPersistence(firebase.auth.Auth.Persistence.LOCAL);
+  window._firebase = {
+    auth: _auth, db: _db,
+    GoogleAuthProvider: firebase.auth.GoogleAuthProvider,
+  };
+</script>
+
+<style>
+  body { margin: 0; background: #0d1117; }
+  #root { height: 100vh; }
+
+  /* ── Sign-in screen ── */
+  .signin-screen {
+    display: flex; flex-direction: column; align-items: center;
+    justify-content: center; height: 100vh;
+    background: #0d1117; gap: 24px;
+    font-family: 'IBM Plex Mono', monospace;
+  }
+  .signin-logo  { font-size: 48px; }
+  .signin-title { font-family: 'Playfair Display', serif; font-size: 28px;
+                  color: #d4a017; letter-spacing: 1px; }
+  .signin-sub   { font-size: 13px; color: #6b7280; }
+  .google-btn   {
+    display: flex; align-items: center; gap: 12px;
+    background: #fff; color: #222; border: none; border-radius: 8px;
+    padding: 14px 28px; font-size: 15px; font-weight: 600;
+    font-family: 'IBM Plex Mono', monospace; cursor: pointer;
+    box-shadow: 0 2px 12px rgba(0,0,0,.4); transition: transform .15s, box-shadow .15s;
+  }
+  .google-btn:hover  { transform: translateY(-1px); box-shadow: 0 4px 20px rgba(0,0,0,.5); }
+  .google-btn:active { transform: translateY(0); }
+  .google-btn img    { width: 22px; height: 22px; }
+  .signin-error      { color: #e05c5c; font-size: 13px; max-width: 320px; text-align: center; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<div id="fatal-error"></div>
+<script>
+window.onerror=function(msg,src,line,col,err){
+  var el=document.getElementById("fatal-error");
+  if(el){el.style.display="block";el.textContent="ERROR: "+msg+"\nFile: "+src+"\nLine: "+line+"\n\n"+(err?err.stack:"");}
+  return false;
+};
+</script>
+
+
+<script>
+// ════════════════════════════════════════════════════════════════════════════
+// FIREBASE HELPERS
+// ════════════════════════════════════════════════════════════════════════════
+// Storage layout:
+//   users/{uid}/kb/meta       — tree, columns, trash, templates, pinned, recentIds
+//   users/{uid}/kb/entries/items/{entryId} — one doc per entry (1MB each)
+// Legacy: users/{uid}/kb/data — old single-doc format (auto-migrated on load)
+
+function stripBadValues(obj) {
+  if (obj === undefined || obj === null) return "";
+  if (obj !== obj) return ""; // NaN
+  if (typeof obj === "function") return "";
+  if (Array.isArray(obj)) return obj.map(stripBadValues);
+  if (typeof obj === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (v !== undefined) out[k] = stripBadValues(v);
+    }
+    return out;
+  }
+  return obj;
+}
+
+async function fbLoad(uid) {
+  const { db } = window._firebase;
+  const base = db.collection("users").doc(uid).collection("kb");
+
+  // Try new split format
+  const [metaSnap, entSnap] = await Promise.all([
+    base.doc("meta").get(),
+    base.doc("entries").collection("items").get(),
+  ]);
+
+  if (metaSnap.exists || !entSnap.empty) {
+    const meta = metaSnap.exists ? metaSnap.data() : {};
+    const entries = {};
+    entSnap.forEach(d => { entries[d.id] = d.data(); });
+
+    // Clean up legacy doc if it exists to prevent stale re-migration
+    base.doc("data").get().then(leg => {
+      if (leg.exists) base.doc("data").delete().catch(()=>{});
+    }).catch(()=>{});
+
+    return {
+      tree:          meta.tree          || {id:"root",name:"My Knowledge Base",type:"folder",children:[]},
+      globalColumns: meta.globalColumns || [],
+      trash:         meta.trash         || [],
+      templates:     meta.templates     || [],
+      pinned:        meta.pinned        || [],
+      recentIds:     meta.recentIds     || [],
+      snippets:      meta.snippets      || {tree:{id:"sroot",name:"Snippets",type:"folder",children:[]},items:{}},
+      entries,
+    };
+  }
+
+  // Legacy fallback — auto-migrate
+  const legSnap = await base.doc("data").get();
+  if (!legSnap.exists) return null;
+  const d = legSnap.data();
+  const legacy = d.payload ? JSON.parse(d.payload) : (d.entries ? d : null);
+  if (legacy) {
+    setTimeout(async () => {
+      try {
+        await fbSaveMeta(uid, legacy);
+        await Promise.all(Object.entries(legacy.entries||{}).map(([id,e])=>fbSaveEntry(uid,id,e)));
+        console.log("Migrated to split-doc format");
+      } catch(e) { console.warn("Migration failed:", e.message); }
+    }, 3000);
+  }
+  return legacy;
+}
+
+async function fbSaveMeta(uid, data) {
+  const { db } = window._firebase;
+  const c = stripBadValues(data);
+  await db.collection("users").doc(uid).collection("kb").doc("meta").set({
+    tree:          c.tree          || {},
+    globalColumns: c.globalColumns || [],
+    trash:         c.trash         || [],
+    templates:     c.templates     || [],
+    pinned:        c.pinned        || [],
+    recentIds:     c.recentIds     || [],
+    snippets:      c.snippets      || {tree:{id:"sroot",name:"Snippets",type:"folder",children:[]},items:{}},
+    updatedAt:     Date.now(),
+  });
+}
+
+async function fbSaveEntry(uid, entryId, entry) {
+  const { db } = window._firebase;
+  await db.collection("users").doc(uid).collection("kb")
+    .doc("entries").collection("items").doc(entryId)
+    .set(stripBadValues(entry));
+}
+
+async function fbDeleteEntry(uid, entryId) {
+  const { db } = window._firebase;
+  await db.collection("users").doc(uid).collection("kb")
+    .doc("entries").collection("items").doc(entryId).delete();
+}
+
+// Full save — used only for migration
+async function fbSaveAll(uid, data) {
+  const c = stripBadValues(data);
+  await fbSaveMeta(uid, c);
+  await Promise.all(Object.entries(c.entries||{}).map(([id,e])=>fbSaveEntry(uid,id,e)));
+}
+
+
+
+</script>
+
+<script type="text/babel" data-presets="react" data-plugins="transform-class-properties">
+const { useState, useEffect, useCallback, useRef, createContext, useContext } = React;
+
+// ════════════════════════════════════════════════════════════════════════════
+// CONSTANTS & HELPERS
+// ════════════════════════════════════════════════════════════════════════════
+const uid = () => Math.random().toString(36).slice(2, 10);
+
+const DEFAULT_COLUMNS = ["Specimen Name","Clinical Features","History","Gross Pathology","My Interpretation","Microscopy Sign Out","Final Notes"];
+
+const BLOCK_TYPES = [
+  { type:"text",     label:"Text",      icon:"¶"  },
+  { type:"bullet",   label:"Bullets",   icon:"•"  },
+  { type:"numbered", label:"Numbered",  icon:"1." },
+  { type:"alpha",    label:"Alpha",     icon:"a." },
+  { type:"roman",    label:"Roman",     icon:"i." },
+  { type:"check",    label:"Checklist", icon:"☑"  },
+  { type:"arrow",    label:"Arrows",    icon:"→"  },
+  { type:"mindmap",  label:"Mind Map",  icon:"✦"  },
+  { type:"table",    label:"Table",     icon:"⊞"  },
+];
+
+const makeBlock = (type) => {
+  const b = { id:uid(), type,
+    content: type==="text" ? "" : type==="table" ? {rows:[["",""],["",""]],headers:["Column 1","Column 2"]} : [],
+  };
+  if (type==="mindmap") b.mindmap = {center:"Topic",nodes:[],layout:"radial"};
+  return b;
+};
+const makeListItem = () => ({ id:uid(), text:"", checked:false });
+const getPrefix = (type,idx) => {
+  if(type==="bullet")  return "•";
+  if(type==="numbered")return `${idx+1}.`;
+  if(type==="alpha")   return `${String.fromCharCode(97+idx)}.`;
+  if(type==="roman")   return (["i","ii","iii","iv","v","vi","vii","viii","ix","x"][idx])||`${idx+1}.`;
+  if(type==="arrow")   return "→";
+  return "";
+};
+
+const INITIAL_DATA = {
+  tree:{ id:"root", name:"My Knowledge Base", type:"folder", children:[] },
+  entries:{}, globalColumns: DEFAULT_COLUMNS, trash:[],
+  templates:[], pinned:[], recentIds:[],
+  snippets:{ tree:{id:"sroot",name:"Snippets",type:"folder",children:[]}, items:{} },
+};
+
+
+const COLOR_TAGS = [
+  {id:"red",     bg:"#7f1d1d", text:"#fca5a5"},
+  {id:"orange",  bg:"#7c2d12", text:"#fb923c"},
+  {id:"amber",   bg:"#78350f", text:"#fcd34d"},
+  {id:"lime",    bg:"#1a2e05", text:"#bef264"},
+  {id:"green",   bg:"#14532d", text:"#4ade80"},
+  {id:"cyan",    bg:"#0c4a6e", text:"#67e8f9"},
+  {id:"blue",    bg:"#1e3a8a", text:"#93c5fd"},
+  {id:"violet",  bg:"#4c1d95", text:"#c4b5fd"},
+  {id:"fuchsia", bg:"#701a75", text:"#f0abfc"},
+  {id:"rose",    bg:"#881337", text:"#fda4af"},
+  {id:"slate",   bg:"#1e293b", text:"#94a3b8"},
+  {id:"gold",    bg:"#3b2a00", text:"#fbbf24"},
+];
+
+const ENTRY_COLORS = [
+  {id:"none",    bg:"transparent", text:"var(--text)"},
+  {id:"red",     bg:"#3b0a0a",     text:"#fca5a5"},
+  {id:"orange",  bg:"#3c1407",     text:"#fb923c"},
+  {id:"amber",   bg:"#3b1a05",     text:"#fcd34d"},
+  {id:"lime",    bg:"#0d1a02",     text:"#bef264"},
+  {id:"green",   bg:"#052e16",     text:"#4ade80"},
+  {id:"cyan",    bg:"#062030",     text:"#67e8f9"},
+  {id:"blue",    bg:"#0f1e4a",     text:"#93c5fd"},
+  {id:"violet",  bg:"#250d4a",     text:"#c4b5fd"},
+  {id:"fuchsia", bg:"#350d3a",     text:"#f0abfc"},
+  {id:"rose",    bg:"#3f0619",     text:"#fda4af"},
+  {id:"slate",   bg:"#0f172a",     text:"#94a3b8"},
+  {id:"gold",    bg:"#1c1400",     text:"#fbbf24"},
+];
+
+function findNode(node,id){ if(node.id===id)return node; if(node.children)for(const c of node.children){const f=findNode(c,id);if(f)return f;} return null; }
+function getAllEntries(node,acc=[]){ if(node.type==="entry")acc.push(node.id); (node.children||[]).forEach(c=>getAllEntries(c,acc)); return acc; }
+function updateNodeTree(tree,id,fn){ if(tree.id===id)return fn(tree); return{...tree,children:(tree.children||[]).map(c=>updateNodeTree(c,id,fn))}; }
+function removeNodeTree(tree,id){ return{...tree,children:(tree.children||[]).filter(c=>c.id!==id).map(c=>removeNodeTree(c,id))}; }
+function getPath(tree,id,path=[]){ if(tree.id===id)return path; if(tree.children)for(const c of tree.children){const r=getPath(c,id,[...path,tree]);if(r)return r;} return null; }
+function reorderChildren(tree,parentId,fromIdx,toIdx){
+  return updateNodeTree(tree,parentId,n=>{
+    const ch=[...(n.children||[])];
+    const [item]=ch.splice(fromIdx,1);
+    ch.splice(toIdx,0,item);
+    return{...n,children:ch};
+  });
+}
+function cloneSubtree(node){
+  const idMap={};
+  function clone(n){
+    const newId=uid(); idMap[n.id]=newId;
+    if(n.type==="entry") return{...n,id:newId};
+    return{...n,id:newId,children:(n.children||[]).map(clone)};
+  }
+  return[clone(node),idMap];
+}
+
+const Ctx = createContext(null);
+const useApp = () => useContext(Ctx);
+
+// ════════════════════════════════════════════════════════════════════════════
+// CSS
+// ════════════════════════════════════════════════════════════════════════════
+const CSS = `
+@import url('https://fonts.googleapis.com/css2?family=Playfair+Display:wght@400;600;700&family=IBM+Plex+Mono:wght@400;500&family=Lora:ital,wght@0,400;0,600;1,400&display=swap');
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
+:root{
+  --bg:#0d1117;--bg2:#161b22;--bg3:#1c2230;--bg4:#21283a;
+  --border:#2d3748;--amber:#d4a017;--amber2:#f0c040;--amber-dim:rgba(212,160,23,0.12);
+  --text:#e8dcc8;--text2:#a09880;--text3:#6b7280;--red:#e05c5c;--radius:6px;
+}
+/* Landscape: wider sidebar, more content space */
+@media (orientation: landscape) and (max-height: 500px) {
+  .sidebar { width: 200px !important; min-width: 200px !important; }
+  .sidebar-header { padding: 6px 10px !important; }
+  .sidebar-title { font-size: 14px !important; }
+  .tree-scroll { max-height: calc(100vh - 120px) !important; }
+  .topbar { padding: 4px 10px !important; min-height: 36px !important; }
+  .content { padding: 8px 12px !important; }
+  .entry-grid { gap: 10px !important; }
+  .field-section { padding: 8px 10px !important; }
+  .signin-screen { gap: 12px !important; padding: 16px !important; }
+  .signin-logo { font-size: 32px !important; }
+  .signin-title { font-size: 20px !important; }
+}
+:root.light{
+  --bg:#f5f0e8;--bg2:#fffdf7;--bg3:#ede8dc;--bg4:#e0daca;
+  --border:#c9c0aa;--amber:#b8860b;--amber2:#8b6914;--amber-dim:rgba(184,134,11,0.12);
+  --text:#2c2416;--text2:#5a4e38;--text3:#8a7a60;--red:#c0392b;
+}
+body{background:var(--bg);color:var(--text);font-family:'Lora',serif;}
+#app{display:flex;height:100vh;overflow:hidden;}
+.sidebar{width:270px;min-width:200px;background:var(--bg2);border-right:1px solid var(--border);display:flex;flex-direction:column;overflow:hidden;}
+.sidebar-header{padding:14px;border-bottom:1px solid var(--border);background:var(--bg3);}
+.sidebar-title{font-family:'Playfair Display',serif;font-size:17px;color:var(--amber);margin-bottom:10px;}
+.user-row{display:flex;align-items:center;gap:8px;padding:6px 0 2px;}
+.user-avatar{width:26px;height:26px;border-radius:50%;border:1px solid var(--border);}
+.user-name{font-size:11px;color:var(--text2);font-family:'IBM Plex Mono',monospace;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.signout-btn{background:none;border:1px solid var(--border);border-radius:4px;color:var(--text3);font-size:10px;font-family:'IBM Plex Mono',monospace;padding:2px 7px;cursor:pointer;}
+.signout-btn:hover{border-color:var(--red);color:var(--red);}
+.search-wrap{position:relative;}
+.search-input{width:100%;background:var(--bg4);border:1px solid var(--border);border-radius:var(--radius);padding:7px 10px 7px 30px;color:var(--text);font-size:13px;font-family:'IBM Plex Mono',monospace;outline:none;transition:border-color .2s;}
+.search-input:focus{border-color:var(--amber);}
+.search-icon{position:absolute;left:9px;top:50%;transform:translateY(-50%);color:var(--text3);font-size:12px;}
+.tree-scroll{flex:1;overflow-y:auto;padding:6px 0;}
+.tree-scroll::-webkit-scrollbar{width:3px;}
+.tree-scroll::-webkit-scrollbar-thumb{background:var(--border);border-radius:2px;}
+.tree-row{display:flex;align-items:center;gap:4px;padding:5px 8px;cursor:pointer;border-radius:var(--radius);transition:background .15s;}
+.tree-row:hover{background:var(--bg4);}
+.tree-row.active{background:var(--amber-dim);}
+.tree-row.active .tree-label{color:var(--amber2);}
+.tree-toggle{width:16px;height:16px;display:flex;align-items:center;justify-content:center;color:var(--text3);font-size:10px;flex-shrink:0;}
+.tree-icon{font-size:13px;flex-shrink:0;}
+.tree-label{font-size:13px;color:var(--text);flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.tree-actions{display:flex;gap:2px;}
+.tree-btn{background:none;border:none;cursor:pointer;padding:2px 4px;border-radius:3px;color:var(--text3);font-size:11px;}
+.tree-btn:hover{background:var(--border);color:var(--text);}
+.tree-btn.del:hover{color:var(--red);}
+.sidebar-footer{padding:10px;border-top:1px solid var(--border);display:flex;gap:6px;}
+.compare-bar{padding:8px 10px;background:var(--amber-dim);border-top:1px solid var(--amber);font-size:12px;font-family:'IBM Plex Mono',monospace;color:var(--amber2);display:flex;align-items:center;justify-content:space-between;}
+.main{flex:1;display:flex;flex-direction:column;overflow:hidden;}
+.topbar{display:flex;align-items:center;gap:10px;padding:11px 18px;border-bottom:1px solid var(--border);background:var(--bg2);}
+.topbar-title{font-family:'Playfair Display',serif;font-size:21px;color:var(--text);flex:1;}
+.topbar-title input{background:none;border:none;outline:none;font-family:'Playfair Display',serif;font-size:21px;color:var(--text);width:100%;}
+.content{flex:1;overflow-y:auto;padding:20px 24px;}
+.content::-webkit-scrollbar{width:4px;}
+.content::-webkit-scrollbar-thumb{background:var(--border);border-radius:2px;}
+.btn{border-radius:var(--radius);font-family:'IBM Plex Mono',monospace;font-size:12px;padding:6px 14px;cursor:pointer;border:1px solid transparent;transition:all .15s;}
+.btn-sm{padding:5px 10px;font-size:11px;}
+.btn-ghost{background:none;border-color:var(--border);color:var(--text2);}
+.btn-ghost:hover{border-color:var(--amber);color:var(--amber);}
+.btn-amber{background:var(--amber);color:var(--bg);border-color:var(--amber);}
+.btn-amber:hover{background:var(--amber2);}
+.breadcrumb{font-size:12px;font-family:'IBM Plex Mono',monospace;color:var(--text3);margin-bottom:14px;display:flex;flex-wrap:wrap;gap:4px;}
+.breadcrumb span{cursor:pointer;}.breadcrumb span:hover{color:var(--amber);}
+.empty{display:flex;flex-direction:column;align-items:center;justify-content:center;padding:60px 20px;gap:12px;}
+.empty-icon{font-size:40px;opacity:.4;}
+.empty p{font-size:14px;color:var(--text3);text-align:center;line-height:1.7;}
+.folder-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px;}
+.folder-card{background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:18px 14px;cursor:pointer;transition:all .2s;text-align:center;}
+.folder-card:hover{border-color:var(--amber);background:var(--bg3);}
+.entry-grid{display:flex;flex-direction:column;gap:14px;}
+.field-row{display:flex;gap:0;align-items:flex-start;}
+.field-add-col{width:38px;flex-shrink:0;display:flex;flex-direction:column;align-items:center;padding-top:8px;position:relative;}
+.field-add-btn{background:none;border:1px solid var(--border);border-radius:50%;width:24px;height:24px;display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--text3);font-size:14px;transition:all .15s;}
+.field-add-btn:hover{border-color:var(--amber);color:var(--amber);}
+.block-picker{position:absolute;left:30px;top:0;background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:8px;z-index:50;width:160px;box-shadow:0 4px 20px rgba(0,0,0,.4);}
+.block-picker-title{font-family:'IBM Plex Mono',monospace;font-size:10px;color:var(--text3);letter-spacing:.1em;padding:2px 6px 6px;}
+.block-picker-btn{display:flex;align-items:center;gap:8px;width:100%;background:none;border:none;cursor:pointer;padding:6px 8px;border-radius:4px;color:var(--text);font-size:13px;font-family:'Lora',serif;}
+.block-picker-btn:hover{background:var(--bg4);}
+.block-picker-icon{width:20px;text-align:center;color:var(--amber);font-size:12px;}
+.field-card{flex:1;background:var(--bg2);border:1px solid var(--border);border-radius:10px;overflow:hidden;}
+.field-card-header{display:flex;align-items:center;justify-content:space-between;padding:8px 14px;background:var(--bg3);border-bottom:1px solid var(--border);}
+.field-card-title{font-family:'IBM Plex Mono',monospace;font-size:11px;color:var(--amber2);letter-spacing:.08em;font-weight:500;}
+.field-card-body{padding:10px 14px;display:flex;flex-direction:column;gap:8px;}
+.block-wrap{background:var(--bg3);border:1px solid var(--border);border-radius:8px;overflow:hidden;}
+.block-header{display:flex;align-items:center;padding:5px 10px;background:var(--bg4);border-bottom:1px solid var(--border);}
+.block-badge{font-family:'IBM Plex Mono',monospace;font-size:10px;color:var(--text3);letter-spacing:.05em;}
+.block-body{padding:8px 10px;}
+.block-textarea{width:100%;background:none;border:none;outline:none;color:var(--text);font-family:'Lora',serif;font-size:14px;line-height:1.7;resize:none;min-height:80px;}
+.list-row{display:flex;align-items:center;gap:6px;margin-bottom:3px;}
+.list-prefix{font-family:'IBM Plex Mono',monospace;font-size:12px;color:var(--amber);min-width:20px;text-align:right;flex-shrink:0;}
+.list-input{flex:1;background:none;border:none;outline:none;color:var(--text);font-family:'Lora',serif;font-size:14px;padding:2px 0;}
+.list-del{background:none;border:none;cursor:pointer;color:var(--text3);font-size:11px;padding:2px;}
+.list-del:hover{color:var(--red);}
+.add-item-btn{background:none;border:1px dashed var(--border);border-radius:4px;color:var(--text3);font-size:12px;font-family:'IBM Plex Mono',monospace;padding:4px 10px;cursor:pointer;text-align:left;transition:all .15s;margin-top:2px;}
+.add-item-btn:hover{border-color:var(--amber);color:var(--amber);}
+.image-upload-area{border:2px dashed var(--border);border-radius:8px;padding:18px 12px;display:flex;flex-direction:column;align-items:center;gap:8px;width:100%;text-align:center;}
+.table-block{overflow-x:auto;padding:4px 0;}
+.table-block table{border-collapse:collapse;width:100%;}
+.table-block th,.table-block td{border:1px solid var(--border);padding:0;}
+.table-block th{background:var(--bg3);}
+.table-cell-input{width:100%;background:none;border:none;outline:none;padding:7px 9px;color:var(--text);font-size:13px;font-family:'Lora',serif;min-width:80px;}
+.table-header-input{width:100%;background:none;border:none;outline:none;padding:7px 9px;color:var(--amber2);font-size:11px;font-family:'IBM Plex Mono',monospace;letter-spacing:.05em;}
+.table-footer{display:flex;gap:6px;margin-top:5px;}
+.table-add-btn{background:none;border:1px dashed var(--border);border-radius:4px;color:var(--text3);cursor:pointer;font-size:11px;padding:3px 10px;font-family:'IBM Plex Mono',monospace;transition:all .15s;}
+.table-add-btn:hover{border-color:var(--amber);color:var(--amber);}
+.table-del-col{background:none;border:none;color:var(--border);cursor:pointer;font-size:9px;padding:2px 4px;width:100%;}
+.table-del-col:hover{color:var(--red);}
+.tags-row{display:flex;flex-wrap:wrap;gap:6px;align-items:center;}
+.tag{background:var(--bg4);border:1px solid var(--border);border-radius:20px;padding:2px 10px;font-family:'IBM Plex Mono',monospace;font-size:11px;color:var(--text2);display:flex;align-items:center;gap:4px;}
+.tag button{background:none;border:none;cursor:pointer;color:var(--text3);font-size:10px;padding:0;}
+.tag button:hover{color:var(--red);}
+.search-results{display:flex;flex-direction:column;gap:6px;}
+.search-result{background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:10px 14px;cursor:pointer;transition:all .15s;}
+.search-result:hover{border-color:var(--amber);}
+.filter-tag{background:var(--bg4);border:1px solid var(--border);border-radius:20px;padding:3px 11px;font-family:'IBM Plex Mono',monospace;font-size:11px;color:var(--text3);cursor:pointer;transition:all .15s;}
+.filter-tag:hover,.filter-tag.active{border-color:var(--amber);color:var(--amber);background:var(--amber-dim);}
+.entry-select-check{accent-color:var(--amber);width:15px;height:15px;cursor:pointer;}
+.compare-table-wrap{overflow-x:auto;}
+.compare-table{width:100%;border-collapse:collapse;font-size:13px;}
+.compare-table th,.compare-table td{border:1px solid var(--border);padding:9px 13px;vertical-align:top;text-align:left;}
+.compare-table th{background:var(--bg3);font-family:'Playfair Display',serif;font-size:13px;color:var(--amber);}
+.compare-table td:first-child{background:var(--bg3);font-family:'IBM Plex Mono',monospace;font-size:11px;color:var(--text2);}
+.trash-item{display:flex;align-items:center;gap:12px;background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin-bottom:8px;}
+.trash-item-info{flex:1;min-width:0;}
+.trash-item-name{font-size:14px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.trash-item-meta{font-size:11px;color:var(--text3);font-family:'IBM Plex Mono',monospace;margin-top:3px;}
+.trash-actions{display:flex;gap:6px;flex-shrink:0;}
+.modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,.75);display:flex;align-items:center;justify-content:center;z-index:200;}
+.modal{background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:22px;min-width:320px;max-width:90vw;box-shadow:0 4px 30px rgba(0,0,0,.5);}
+.modal h3{font-family:'Playfair Display',serif;font-size:17px;color:var(--amber);margin-bottom:13px;}
+.modal input,.modal select{width:100%;background:var(--bg4);border:1px solid var(--border);border-radius:var(--radius);padding:8px 11px;color:var(--text);font-size:13px;font-family:'Lora',serif;outline:none;margin-bottom:11px;}
+.modal input:focus,.modal select:focus{border-color:var(--amber);}
+.modal-btns{display:flex;gap:7px;justify-content:flex-end;}
+.folder-picker{max-height:260px;overflow-y:auto;border:1px solid var(--border);border-radius:6px;margin-bottom:12px;}
+.fp-row{display:flex;align-items:center;gap:6px;padding:8px 12px;cursor:pointer;font-size:13px;color:var(--text);}
+.fp-row:hover{background:var(--bg4);}
+.fp-row.selected{background:var(--amber-dim);color:var(--amber2);}
+.fade-in{animation:fadeIn .2s ease;}
+@keyframes fadeIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+.save-indicator{position:fixed;bottom:16px;right:16px;background:var(--bg2);border:1px solid var(--border);border-radius:6px;padding:6px 12px;font-size:11px;font-family:'IBM Plex Mono',monospace;color:var(--text3);z-index:100;transition:opacity .3s;}
+`;
+
+// ════════════════════════════════════════════════════════════════════════════
+// MIND MAP (abbreviated — full version preserved)
+// ════════════════════════════════════════════════════════════════════════════
+function MindMap({block,onUpdate}){
+  const mm=block.mindmap||{center:"Topic",nodes:[],layout:"radial"};
+  const W=520,H=320,cx=W/2,cy=H/2;
+  const [editing,setEditing]=useState(null);
+  const [editVal,setEditVal]=useState("");
+  const svgRef=useRef();
+  const [pan,setPan]=useState({x:0,y:0});
+  const [zoom,setZoom]=useState(1);
+  const panRef=useRef(null);
+
+  const saveEdit=()=>{
+    if(editing==="center"){onUpdate({...block,mindmap:{...mm,center:editVal}});}
+    else{const nodes=mm.nodes.map(n=>n.id===editing?{...n,text:editVal}:n);onUpdate({...block,mindmap:{...mm,nodes}});}
+    setEditing(null);
+  };
+
+  const positions=(nodes,layout)=>{
+    const pos={};
+    if(layout==="radial"){
+      const roots=nodes.filter(n=>!n.parent);
+      roots.forEach((n,i)=>{const a=(2*Math.PI*i/roots.length)-Math.PI/2;pos[n.id]={x:cx+120*Math.cos(a),y:cy+90*Math.sin(a)};});
+      const walk=(pid,depth)=>{const ch=nodes.filter(n=>n.parent===pid);ch.forEach((n,i)=>{const pa=pos[pid]||{x:cx,y:cy};const a=Math.atan2(pa.y-cy,pa.x-cx)+(i-ch.length/2)*0.5;const r=80+depth*60;pos[n.id]={x:pa.x+r*Math.cos(a),y:pa.y+r*Math.sin(a)};walk(n.id,depth+1);});};
+      roots.forEach(n=>walk(n.id,1));
+    }else if(layout==="tree"){
+      const roots=nodes.filter(n=>!n.parent);const cols={};
+      const assign=(pid,col,row)=>{const ch=nodes.filter(n=>n.parent===pid);ch.forEach((n,i)=>{pos[n.id]={x:100+col*130,y:40+row*60};assign(n.id,col+1,row+i);});return ch.length;};
+      let r=0;roots.forEach(n=>{pos[n.id]={x:100,y:40+r*60};r+=assign(n.id,1,r)+1;});
+    }else if(layout==="circle"){
+      nodes.forEach((n,i)=>{const a=(2*Math.PI*i/nodes.length)-Math.PI/2;pos[n.id]={x:cx+140*Math.cos(a),y:cy+100*Math.sin(a)};});
+    }else{
+      nodes.forEach((n,i)=>{pos[n.id]={x:80+(i%4)*110,y:60+Math.floor(i/4)*70};});
+    }
+    return pos;
+  };
+
+  const pos=positions(mm.nodes,mm.layout);
+  const addNode=()=>{const id=uid();onUpdate({...block,mindmap:{...mm,nodes:[...mm.nodes,{id,text:"Node",parent:null}]}});};
+  const delNode=id=>onUpdate({...block,mindmap:{...mm,nodes:mm.nodes.filter(n=>n.id!==id&&n.parent!==id)}});
+  const layouts=["radial","tree","circle","grid"];
+
+  return(<div style={{border:"1px solid var(--border)",borderRadius:8,overflow:"hidden",background:"var(--bg3)"}}>
+    <div style={{display:"flex",gap:6,padding:"6px 10px",background:"var(--bg4)",borderBottom:"1px solid var(--border)",flexWrap:"wrap"}}>
+      {layouts.map(l=><button key={l} onClick={()=>onUpdate({...block,mindmap:{...mm,layout:l}})}
+        style={{fontSize:10,fontFamily:"IBM Plex Mono,monospace",padding:"2px 8px",border:`1px solid ${mm.layout===l?"var(--amber)":"var(--border)"}`,
+        borderRadius:3,background:mm.layout===l?"var(--amber-dim)":"none",color:mm.layout===l?"var(--amber)":"var(--text3)",cursor:"pointer"}}>{l}</button>)}
+      <button onClick={addNode} style={{fontSize:10,fontFamily:"IBM Plex Mono,monospace",padding:"2px 8px",border:"1px solid var(--border)",borderRadius:3,background:"none",color:"var(--text3)",cursor:"pointer",marginLeft:"auto"}}>+ node</button>
+    </div>
+    <svg ref={svgRef} width="100%" viewBox={`0 0 ${W} ${H}`} style={{display:"block",cursor:"grab",minHeight:180}}>
+      <g transform={`translate(${pan.x},${pan.y}) scale(${zoom})`}>
+        {mm.nodes.map(n=>{const p=n.parent?pos[n.parent]:null;const np=pos[n.id];if(!np)return null;return p?<line key={`l${n.id}`} x1={cx} y1={cy} x2={np.x} y2={np.y} stroke="var(--border)" strokeWidth="1.5"/>:null;})}
+        {mm.nodes.map(n=>{const np=pos[n.id];if(!np)return null;return(<g key={n.id}>
+          <line x1={cx} y1={cy} x2={np.x} y2={np.y} stroke="var(--border)" strokeWidth="1.5"/>
+          <circle cx={np.x} cy={np.y} r={24} fill="var(--bg4)" stroke="var(--amber)" strokeWidth="1.5" style={{cursor:"pointer"}} onDoubleClick={()=>{setEditing(n.id);setEditVal(n.text);}}/>
+          {editing===n.id
+            ?<foreignObject x={np.x-30} y={np.y-10} width={60} height={20}>
+              <input value={editVal} onChange={e=>setEditVal(e.target.value)} onBlur={saveEdit} onKeyDown={e=>e.key==="Enter"&&saveEdit()} autoFocus style={{width:"100%",background:"var(--bg)",border:"1px solid var(--amber)",borderRadius:3,color:"var(--text)",fontSize:10,textAlign:"center",outline:"none"}}/>
+            </foreignObject>
+            :<text x={np.x} y={np.y+4} textAnchor="middle" fill="var(--text)" fontSize={10} style={{pointerEvents:"none",userSelect:"none"}}>{n.text}</text>}
+          <text x={np.x+18} y={np.y-18} fill="var(--red)" fontSize={12} style={{cursor:"pointer"}} onClick={()=>delNode(n.id)}>×</text>
+        </g>);})}
+        <circle cx={cx} cy={cy} r={34} fill="var(--amber-dim)" stroke="var(--amber)" strokeWidth={2} style={{cursor:"pointer"}} onDoubleClick={()=>{setEditing("center");setEditVal(mm.center);}}/>
+        {editing==="center"
+          ?<foreignObject x={cx-36} y={cy-10} width={72} height={20}>
+            <input value={editVal} onChange={e=>setEditVal(e.target.value)} onBlur={saveEdit} onKeyDown={e=>e.key==="Enter"&&saveEdit()} autoFocus style={{width:"100%",background:"var(--bg)",border:"1px solid var(--amber)",borderRadius:3,color:"var(--amber)",fontSize:11,textAlign:"center",outline:"none"}}/>
+          </foreignObject>
+          :<text x={cx} y={cy+4} textAnchor="middle" fill="var(--amber)" fontSize={11} fontWeight="bold" style={{pointerEvents:"none",userSelect:"none"}}>{mm.center}</text>}
+      </g>
+    </svg>
+  </div>);
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// BLOCKS
+// ════════════════════════════════════════════════════════════════════════════
+function ListRow({item,index,type,onChange,onDelete,onEnter}){
+  return(<div className="list-row">
+    {type==="check"
+      ?<input type="checkbox" className="entry-select-check" checked={item.checked} onChange={e=>onChange({...item,checked:e.target.checked})}/>
+      :<span className="list-prefix">{getPrefix(type,index)}</span>}
+    <input className="list-input" value={item.text} placeholder="Item…"
+      style={{textDecoration:type==="check"&&item.checked?"line-through":"none",color:type==="check"&&item.checked?"var(--text3)":"var(--text)"}}
+      onChange={e=>onChange({...item,text:e.target.value})}
+      onKeyDown={e=>{if(e.key==="Enter")onEnter();}}/>
+    <button className="list-del" onClick={onDelete}>✕</button>
+  </div>);
+}
+
+function ListBlock({block,onUpdate}){
+  const [items,setItems]=useState(()=>Array.isArray(block.content)?block.content:[]);
+  const prevId=useRef(block.id);
+  useEffect(()=>{if(prevId.current!==block.id){setItems(Array.isArray(block.content)?block.content:[]);prevId.current=block.id;}},[block.id]);
+  const commit=next=>{setItems(next);onUpdate({...block,content:next});};
+  return(<div className="block-body">
+    {items.map((item,i)=><ListRow key={item.id} item={item} index={i} type={block.type}
+      onChange={u=>commit(items.map(x=>x.id===item.id?u:x))}
+      onDelete={()=>commit(items.filter(x=>x.id!==item.id))}
+      onEnter={()=>commit([...items,makeListItem()])}/>)}
+    <button className="add-item-btn" onClick={()=>commit([...items,makeListItem()])}>+ add item</button>
+  </div>);
+}
+
+function TextBlock({block,onUpdate}){
+  const [val,setVal]=useState(block.content||"");
+  const prevId=useRef(block.id);
+  const saveTimer=useRef(null);
+  useEffect(()=>{if(prevId.current!==block.id){setVal(block.content||"");prevId.current=block.id;}},[block.id]);
+  const handleChange=e=>{
+    const v=e.target.value; setVal(v);
+    clearTimeout(saveTimer.current);
+    saveTimer.current=setTimeout(()=>onUpdate({...block,content:v}),300);
+  };
+  return(<div className="block-body"><textarea className="block-textarea" value={val} placeholder="Type here…" onChange={handleChange} onBlur={()=>onUpdate({...block,content:val})}/></div>);
+}
+
+function FieldSection({entryId,col,initialBlocks,onSave,onRemoveCol,onRenameCol}){
+  const {setModal}=useApp();
+  const [blocks,setBlocks]=useState(initialBlocks||[]);
+  const [pickerOpen,setPicker]=useState(false);
+  const [editingTitle,setEditingTitle]=useState(false);
+  const [titleVal,setTitleVal]=useState(col);
+  const titleInputRef=useRef();
+  const prevKey=useRef(`${entryId}::${col}`);
+  const pickerRef=useRef();
+  const history=useRef([]);
+  const MAX_HISTORY=30;
+
+  useEffect(()=>{const k=`${entryId}::${col}`;if(prevKey.current!==k){setBlocks(initialBlocks||[]);history.current=[];prevKey.current=k;}},[entryId,col]);
+  useEffect(()=>{if(!pickerOpen)return;const h=e=>{if(pickerRef.current&&!pickerRef.current.contains(e.target))setPicker(false);};document.addEventListener("mousedown",h);return()=>document.removeEventListener("mousedown",h);},[pickerOpen]);
+
+  const [canUndo,setCanUndo]=useState(false);
+  const commit=(b,pushHistory=true)=>{
+    if(pushHistory){history.current=[...history.current,blocks].slice(-MAX_HISTORY);setCanUndo(true);}
+    setBlocks(b);onSave(col,b);
+  };
+  const undo=()=>{
+    if(!history.current.length)return;
+    const prev=history.current[history.current.length-1];
+    history.current=history.current.slice(0,-1);
+    setCanUndo(history.current.length>0);
+    setBlocks(prev);onSave(col,prev);
+  };
+  const addBlock=type=>{commit([...blocks,makeBlock(type)]);setPicker(false);};
+
+  const insertSnippet=()=>{
+    setModal({
+      type:"snip_picker",
+      onInsert:(newBlock)=>{commit([...blocks,newBlock]);}
+    });
+    setPicker(false);
+  };
+
+  return(<div className="field-row">
+    <div className="field-add-col" ref={pickerRef}>
+      <button className="field-add-btn" onClick={()=>setPicker(o=>!o)} title="Add block">+</button>
+      <button className="field-add-btn" onClick={insertSnippet} title="Insert snippet" style={{marginTop:4,fontSize:11}}>📝</button>
+      {pickerOpen&&<div className="block-picker">
+        <div className="block-picker-title">ADD BLOCK</div>
+        {BLOCK_TYPES.map(bt=><button key={bt.type} className="block-picker-btn" onMouseDown={e=>{e.preventDefault();addBlock(bt.type);}}><span className="block-picker-icon">{bt.icon}</span>{bt.label}</button>)}
+      </div>}
+    </div>
+    <div className="field-card">
+      <div className="field-card-header">
+        {editingTitle
+          ?<input ref={titleInputRef} value={titleVal}
+              style={{background:"var(--bg4)",border:"1px solid var(--amber)",borderRadius:4,padding:"2px 8px",color:"var(--amber2)",fontSize:11,fontFamily:"IBM Plex Mono,monospace",outline:"none",width:"100%",maxWidth:180}}
+              onChange={e=>setTitleVal(e.target.value)}
+              onBlur={()=>{setEditingTitle(false);onRenameCol(titleVal);}}
+              onKeyDown={e=>{if(e.key==="Enter"){setEditingTitle(false);onRenameCol(titleVal);}if(e.key==="Escape"){setEditingTitle(false);setTitleVal(col);}}}/>
+          :<span className="field-card-title" style={{cursor:"pointer"}} onClick={()=>{setTitleVal(col);setEditingTitle(true);setTimeout(()=>titleInputRef.current?.focus(),50);}}>{col}</span>}
+        <div style={{display:"flex",gap:4,alignItems:"center"}}>
+          {canUndo&&<button className="tree-btn" onClick={undo} style={{fontSize:13,color:"var(--amber)"}}>↩ undo</button>}
+          <button className="tree-btn del" onClick={onRemoveCol} style={{fontSize:11}}>✕ col</button>
+        </div>
+      </div>
+      <div className="field-card-body">
+        {blocks.map(block=>{
+          const onUpdate=upd=>commit(blocks.map(b=>b.id===block.id?upd:b));
+          const onDelete=()=>commit(blocks.filter(b=>b.id!==block.id));
+          return(<div key={block.id} className="block-wrap">
+            <button className="block-del" onClick={onDelete}>✕</button>
+            {block.type==="text"    &&<TextBlock  block={block} onUpdate={onUpdate}/>}
+            {block.type==="mindmap" &&<MindMap    block={block} onUpdate={onUpdate}/>}
+            {block.type==="table"&&<SheetBlock block={block} onUpdate={onUpdate}/>}
+            {!["text","mindmap","table"].includes(block.type)&&<ListBlock block={block} onUpdate={onUpdate}/>}
+          </div>);
+        })}
+      </div>
+    </div>
+  </div>);
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// VIEWS
+// ════════════════════════════════════════════════════════════════════════════
+function TagRow({entryId}){
+  const {data,update}=useApp();
+  const entry=data.entries[entryId];
+  const [tagInput,setTagInput]=useState("");
+  const [selectedColor,setSelectedColor]=useState(null);
+  const [showColors,setShowColors]=useState(false);
+
+  const colorTags=entry.colorTags||[];
+
+  const addTag=()=>{
+    const t=tagInput.trim().toLowerCase();
+    if(!t)return;
+    if(colorTags.some(ct=>ct.text===t&&ct.color===selectedColor))return;
+    update(prev=>({...prev,entries:{...prev.entries,[entryId]:{...prev.entries[entryId],
+      colorTags:[...(prev.entries[entryId].colorTags||[]),{id:uid(),text:t,color:selectedColor}]}}}));
+    setTagInput(""); setSelectedColor(null); setShowColors(false);
+  };
+
+  const removeTag=id=>update(prev=>({...prev,entries:{...prev.entries,[entryId]:{...prev.entries[entryId],
+    colorTags:(prev.entries[entryId].colorTags||[]).filter(ct=>ct.id!==id)}}}));
+
+  const pendingC=COLOR_TAGS.find(x=>x.id===selectedColor);
+
+  return(<div style={{background:"var(--bg2)",border:"1px solid var(--border)",borderRadius:8,padding:"10px 14px"}}>
+    <div style={{fontSize:11,color:"var(--text3)",fontFamily:"IBM Plex Mono,monospace",marginBottom:7}}>TAGS</div>
+    <div style={{display:"flex",flexWrap:"wrap",gap:6,marginBottom:8}}>
+      {colorTags.map(ct=>{
+        const c=COLOR_TAGS.find(x=>x.id===ct.color);
+        return(<span key={ct.id} style={{
+          display:"inline-flex",alignItems:"center",gap:4,
+          background:c?c.bg:"var(--bg3)",color:c?c.text:"var(--text)",
+          border:`1px solid ${c?c.text+"55":"var(--border)"}`,
+          borderRadius:20,padding:"3px 10px",fontSize:12,
+          fontFamily:"IBM Plex Mono,monospace",
+        }}>
+          {ct.text}
+          <button onClick={()=>removeTag(ct.id)} style={{background:"none",border:"none",cursor:"pointer",
+            color:"inherit",opacity:0.6,padding:0,fontSize:11,lineHeight:1,marginLeft:2}}>✕</button>
+        </span>);
+      })}
+    </div>
+    <div style={{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap"}}>
+      <button className="btn btn-ghost btn-sm" onClick={()=>setShowColors(v=>!v)}
+        style={{color:pendingC?pendingC.text:"var(--text3)",background:pendingC?pendingC.bg:"transparent",
+          border:pendingC?"1px solid "+pendingC.text+"55":"1px solid var(--border)"}}>
+        🎨 {pendingC?pendingC.id:"Color"}
+      </button>
+      <input style={{background:pendingC?pendingC.bg:"var(--bg4)",border:"1px solid var(--border)",
+          borderRadius:4,padding:"3px 8px",color:pendingC?pendingC.text:"var(--text)",fontSize:12,
+          fontFamily:"IBM Plex Mono,monospace",outline:"none",width:110,transition:"all .2s"}}
+        placeholder="add tag…" value={tagInput}
+        onChange={e=>setTagInput(e.target.value)}
+        onKeyDown={e=>{if(e.key==="Enter")addTag();}}/>
+      <button className="btn btn-ghost btn-sm" onClick={addTag}>+</button>
+    </div>
+    {showColors&&(<div style={{display:"flex",gap:5,flexWrap:"wrap",marginTop:8}}>
+      <button onClick={()=>{setSelectedColor(null);setShowColors(false);}}
+        style={{width:22,height:22,borderRadius:"50%",background:"var(--bg4)",
+          border:selectedColor===null?"2px solid var(--amber)":"1px solid var(--border)",
+          cursor:"pointer",fontSize:9,color:"var(--text3)"}}>✕</button>
+      {COLOR_TAGS.map(c=>(<button key={c.id} onClick={()=>{setSelectedColor(c.id);setShowColors(false);}}
+        style={{width:22,height:22,borderRadius:"50%",background:c.bg,
+          border:selectedColor===c.id?"2px solid var(--amber)":`1px solid ${c.text}55`,
+          cursor:"pointer"}} title={c.id}/>))}
+    </div>)}
+  </div>);
+}
+
+function EntryView({entryId}){
+  const {data,update,setModal,setActiveId,setView}=useApp();
+  const entry=data.entries[entryId];
+  const [colConfirm,setColConfirm]=useState(null);
+  const [deletedCol,setDeletedCol]=useState(null);
+  const undoTimer=useRef(null);
+
+  if(!entry)return <div className="empty"><div className="empty-icon">🔍</div><p>Entry not found.</p></div>;
+
+  const saveField=useCallback((col,blocks)=>{update(prev=>({...prev,entries:{...prev.entries,[entryId]:{...prev.entries[entryId],fields:{...prev.entries[entryId].fields,[col]:blocks}}}}));},[entryId,update]);
+
+  const removeCol=col=>{
+    const snapshot={col,index:data.globalColumns.indexOf(col),allFields:Object.fromEntries(Object.entries(data.entries).map(([id,e])=>[id,e.fields?.[col]||[]]))};
+    update(prev=>({...prev,globalColumns:prev.globalColumns.filter(c=>c!==col),entries:Object.fromEntries(Object.entries(prev.entries).map(([id,e])=>{const f={...e.fields};delete f[col];return[id,{...e,fields:f}];}))}));
+    setDeletedCol(snapshot);
+    clearTimeout(undoTimer.current);
+    undoTimer.current=setTimeout(()=>setDeletedCol(null),8000);
+  };
+
+  const undoRemoveCol=()=>{
+    if(!deletedCol)return;
+    clearTimeout(undoTimer.current);
+    update(prev=>{
+      const cols=[...prev.globalColumns];cols.splice(deletedCol.index,0,deletedCol.col);
+      const entries=Object.fromEntries(Object.entries(prev.entries).map(([id,e])=>[id,{...e,fields:{...e.fields,[deletedCol.col]:deletedCol.allFields[id]||[]}}]));
+      return{...prev,globalColumns:cols,entries};
+    });
+    setDeletedCol(null);
+  };
+
+  const renameCol=(oldCol,newCol)=>{
+    if(!newCol.trim()||newCol===oldCol)return;
+    update(prev=>({...prev,globalColumns:prev.globalColumns.map(c=>c===oldCol?newCol:c),entries:Object.fromEntries(Object.entries(prev.entries).map(([id,e])=>{const f={...e.fields};f[newCol]=f[oldCol]||[];delete f[oldCol];return[id,{...e,fields:f}];}))}));
+  };
+
+  return(<div className="entry-grid fade-in">
+    {colConfirm&&<div className="modal-overlay" onClick={()=>setColConfirm(null)}>
+      <div className="modal" onClick={e=>e.stopPropagation()} style={{maxWidth:340}}>
+        <h3>🗑 Delete Column?</h3>
+        <p style={{fontSize:14,color:"var(--text)",lineHeight:1.7,marginBottom:18}}>
+          Delete <strong style={{color:"var(--amber)"}}>{colConfirm}</strong> from all entries?
+          <span style={{display:"block",marginTop:6,fontSize:12,color:"var(--text3)"}}>You can undo immediately after.</span>
+        </p>
+        <div className="modal-btns">
+          <button className="btn btn-ghost" onClick={()=>setColConfirm(null)}>Cancel</button>
+          <button style={{background:"var(--red)",color:"#fff",border:"none",padding:"6px 16px",borderRadius:"var(--radius)",fontFamily:"IBM Plex Mono,monospace",fontSize:12,cursor:"pointer"}}
+            onClick={()=>{removeCol(colConfirm);setColConfirm(null);}}>Delete</button>
+        </div>
+      </div>
+    </div>}
+    {deletedCol&&<div style={{position:"fixed",bottom:24,left:"50%",transform:"translateX(-50%)",background:"var(--bg2)",border:"1px solid var(--amber)",borderRadius:10,padding:"12px 20px",display:"flex",alignItems:"center",gap:12,zIndex:300,boxShadow:"0 4px 20px rgba(0,0,0,.5)",whiteSpace:"nowrap"}}>
+      <span style={{fontSize:13,color:"var(--text)"}}>Column <strong style={{color:"var(--amber)"}}>{deletedCol.col}</strong> deleted</span>
+      <button className="btn btn-amber btn-sm" onClick={undoRemoveCol}>↩ Undo</button>
+    </div>}
+    <div style={{display:"flex",gap:6,marginBottom:6,flexWrap:"wrap"}}>
+      <button className={`btn btn-ghost btn-sm`} onClick={()=>{
+        update(prev=>{const pins=prev.pinned||[];const already=pins.includes(entryId);
+          return{...prev,pinned:already?pins.filter(p=>p!==entryId):[entryId,...pins]};});
+      }} style={{color:data.pinned?.includes(entryId)?"var(--amber)":"var(--text3)"}}>
+        {data.pinned?.includes(entryId)?"📌 Pinned":"📌 Pin"}
+      </button>
+      <button className="btn btn-ghost btn-sm" onClick={()=>setModal({type:"duplicate",entryId})}>📄 Duplicate</button>
+    </div>
+    <TagRow entryId={entryId}/>
+    {(entry.templateColumns||data.globalColumns).map(col=><FieldSection key={`${entryId}::${col}`} entryId={entryId} col={col} initialBlocks={entry.fields?.[col]||[]} onSave={saveField} onRemoveCol={()=>setColConfirm(col)} onRenameCol={(newCol)=>renameCol(col,newCol)}/>)}
+    <button className="btn btn-ghost" style={{alignSelf:"flex-start",marginLeft:38}} onClick={()=>setModal({type:"addcol"})}>+ Add Column</button>
+  </div>);
+}
+
+function FolderView({node}){
+  const {setActiveId,setView}=useApp();
+  const children=node.children||[];
+  if(!children.length)return <div className="empty"><div className="empty-icon">📂</div><p>Empty folder.<br/>Use <strong>+</strong> in the sidebar to add items.</p></div>;
+  return(<div className="folder-grid fade-in">
+    {children.map(c=>{const count=c.type==="folder"?getAllEntries(c).length:null;return(
+      <div key={c.id} className="folder-card" onClick={()=>{setActiveId(c.id);setView("node");}}>
+        <div style={{fontSize:26,marginBottom:7}}>{c.type==="folder"?"📁":"📄"}</div>
+        <div style={{fontSize:13,color:"var(--text)"}}>{c.name}</div>
+        {count!==null&&<div style={{fontSize:11,color:"var(--text3)",marginTop:3,fontFamily:"IBM Plex Mono,monospace"}}>{count} entries</div>}
+      </div>
+    );})}
+  </div>);
+}
+
+function TrashView(){
+  const {data,update}=useApp();
+  const trash=data.trash||[];
+  const [confirm,setConfirm]=useState(null);
+  const fmt=ts=>{const d=Date.now()-ts;if(d<60000)return"just now";if(d<3600000)return`${Math.floor(d/60000)}m ago`;if(d<86400000)return`${Math.floor(d/3600000)}h ago`;return new Date(ts).toLocaleDateString();};
+  const restore=item=>{
+    update(prev=>{
+      const parentId=item.parentId||"root";
+      const parentExists=findNode(prev.tree,parentId);
+      const targetId=parentExists?parentId:"root";
+      const newTree=updateNodeTree(prev.tree,targetId,n=>({...n,children:[...(n.children||[]),item.subtree]}));
+      return{...prev,tree:newTree,entries:{...prev.entries,...item.entries},trash:(prev.trash||[]).filter(x=>x.id!==item.id)};
+    });
+  };
+  const permDel=item=>setConfirm({title:"Permanently Delete?",message:<>Permanently delete <strong style={{color:"var(--amber)"}}>{item.name}</strong>?<span style={{display:"block",marginTop:6,color:"var(--red)"}}>This cannot be undone.</span></>,onConfirm:()=>update(prev=>({...prev,trash:(prev.trash||[]).filter(x=>x.id!==item.id)}))});
+  const empty=()=>setConfirm({title:"Empty Trash?",message:<>Permanently delete all <strong style={{color:"var(--amber)"}}>{trash.length} items</strong>?<span style={{display:"block",marginTop:6,color:"var(--red)"}}>This cannot be undone.</span></>,onConfirm:()=>update(prev=>({...prev,trash:[]}))});
+
+  return(<div className="fade-in">
+    {confirm&&<div className="modal-overlay" onClick={()=>setConfirm(null)}>
+      <div className="modal" onClick={e=>e.stopPropagation()} style={{maxWidth:340}}>
+        <h3>⚠️ {confirm.title}</h3>
+        <p style={{fontSize:14,color:"var(--text)",lineHeight:1.7,marginBottom:18}}>{confirm.message}</p>
+        <div className="modal-btns">
+          <button className="btn btn-ghost" onClick={()=>setConfirm(null)}>Cancel</button>
+          <button style={{background:"var(--red)",color:"#fff",border:"none",padding:"6px 16px",borderRadius:"var(--radius)",fontFamily:"IBM Plex Mono,monospace",fontSize:12,cursor:"pointer"}} onClick={()=>{confirm.onConfirm();setConfirm(null);}}>Delete Forever</button>
+        </div>
+      </div>
+    </div>}
+    <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:16}}>
+      <div style={{fontFamily:"IBM Plex Mono,monospace",fontSize:11,color:"var(--text3)"}}>{trash.length===0?"Trash is empty":`${trash.length} item${trash.length!==1?"s":""} in trash`}</div>
+      {trash.length>0&&<button className="btn btn-sm" style={{background:"var(--red)",color:"#fff",border:"none"}} onClick={empty}>🗑 Empty Trash</button>}
+    </div>
+    {trash.length===0
+      ?<div className="empty"><div className="empty-icon">🗑️</div><p>Nothing in trash.</p></div>
+      :<div>{[...trash].reverse().map(item=>(
+        <div key={item.id} className="trash-item">
+          <div style={{fontSize:22,flexShrink:0}}>{item.subtree?.type==="folder"?"📁":"📄"}</div>
+          <div className="trash-item-info">
+            <div className="trash-item-name">{item.name}</div>
+            <div className="trash-item-meta">Deleted {fmt(item.deletedAt)}</div>
+          </div>
+          <div className="trash-actions">
+            <button className="btn btn-ghost btn-sm" onClick={()=>restore(item)}>↩ Restore</button>
+            <button className="btn btn-sm" style={{background:"none",border:"1px solid var(--red)",color:"var(--red)"}} onClick={()=>permDel(item)}>✕</button>
+          </div>
+        </div>
+      ))}</div>}
+  </div>);
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// SNIPPETS
+// ════════════════════════════════════════════════════════════════════════════
+
+function SnippetsView(){
+  const {data,update}=useApp();
+  const [editingId,setEditingId]=useState(null);
+  const [editName,setEditName]=useState("");
+  const [editContent,setEditContent]=useState("");
+  const [editType,setEditType]=useState("text");
+  const [addingTo,setAddingTo]=useState(null); // folder id
+  const [newFolderName,setNewFolderName]=useState("");
+  const [newSnippetName,setNewSnippetName]=useState("");
+  const [expandedFolders,setExpandedFolders]=useState({"sroot":true});
+
+  const snippets = data.snippets || {tree:{id:"sroot",name:"Snippets",type:"folder",children:[]},items:{}};
+
+  const toggleFolder = id => setExpandedFolders(prev=>({...prev,[id]:!prev[id]}));
+
+  const addFolder = (parentId) => {
+    if(!newFolderName.trim()) return;
+    const newId = uid();
+    update(prev=>{
+      const s = prev.snippets || {tree:{id:"sroot",name:"Snippets",type:"folder",children:[]},items:{}};
+      return {...prev, snippets:{...s,
+        tree: updateNodeTree(s.tree, parentId, f=>({...f,children:[...(f.children||[]),{id:newId,name:newFolderName.trim(),type:"folder",children:[]}]}))
+      }};
+    });
+    setNewFolderName(""); setAddingTo(null);
+    setExpandedFolders(prev=>({...prev,[parentId]:true}));
+  };
+
+  const addSnippet = (parentId) => {
+    if(!newSnippetName.trim()) return;
+    const newId = uid();
+    const item = {id:newId, name:newSnippetName.trim(), type:editType, content: editType==="text" ? "" : []};
+    update(prev=>{
+      const s = prev.snippets || {tree:{id:"sroot",name:"Snippets",type:"folder",children:[]},items:{}};
+      return {...prev, snippets:{
+        tree: updateNodeTree(s.tree, parentId, f=>({...f,children:[...(f.children||[]),{id:newId,name:item.name,type:"snippet"}]})),
+        items: {...s.items,[newId]:item}
+      }};
+    });
+    setNewSnippetName(""); setEditType("text"); setAddingTo(null);
+    setEditingId(newId); setEditName(item.name); setEditContent("");
+  };
+
+  const saveEdit = () => {
+    if(!editingId) return;
+    update(prev=>{
+      const s = prev.snippets||{tree:{id:"sroot",name:"Snippets",type:"folder",children:[]},items:{}};
+      const item = s.items[editingId];
+      const sep = String.fromCharCode(10);
+      const newContent = item?.type==="text" ? editContent :
+        editContent.split(sep).filter(Boolean).map(t=>({id:uid(),text:t,checked:false}));
+      return {...prev, snippets:{...s, items:{...s.items,[editingId]:{...item,name:editName,content:newContent}}}};
+    });
+    setEditingId(null);
+  };
+
+  const deleteSnippet = (snipId, parentId) => {
+    update(prev=>{
+      const s = prev.snippets||{tree:{},items:{}};
+      const newItems = {...s.items}; delete newItems[snipId];
+      return {...prev, snippets:{
+        tree: updateNodeTree(s.tree, parentId||"sroot", f=>({...f,children:(f.children||[]).filter(c=>c.id!==snipId)})),
+        items: newItems
+      }};
+    });
+    if(editingId===snipId) setEditingId(null);
+  };
+
+  const deleteFolder = (folderId, parentId) => {
+    // collect all snippets inside
+    const collectIds = (node) => {
+      if(node.type==="snippet") return [node.id];
+      return (node.children||[]).flatMap(collectIds);
+    };
+    const st = snippets.tree;
+    const fNode = findNode(st, folderId);
+    const ids = fNode ? collectIds(fNode) : [];
+    update(prev=>{
+      const s = prev.snippets||{tree:{},items:{}};
+      const newItems = {...s.items};
+      ids.forEach(id=>delete newItems[id]);
+      return {...prev, snippets:{
+        tree: updateNodeTree(s.tree, parentId||"sroot", f=>({...f,children:(f.children||[]).filter(c=>c.id!==folderId)})),
+        items: newItems
+      }};
+    });
+  };
+
+  const renderTree = (node, parentId=null, depth=0) => {
+    if(!node) return null;
+    if(node.id==="sroot"){
+      return (<div>
+        {(node.children||[]).map(c=>renderTree(c,"sroot",0))}
+        {/* Add folder/snippet to root */}
+        {addingTo==="sroot"
+          ? <div style={{padding:"6px 8px",display:"flex",gap:6}}>
+              <input autoFocus value={newFolderName} onChange={e=>setNewFolderName(e.target.value)}
+                onKeyDown={e=>{if(e.key==="Enter")addFolder("sroot");if(e.key==="Escape")setAddingTo(null);}}
+                placeholder="Folder name…"
+                style={{flex:1,background:"var(--bg3)",border:"1px solid var(--amber)",borderRadius:4,padding:"4px 8px",color:"var(--text)",fontFamily:"IBM Plex Mono,monospace",fontSize:12,outline:"none"}}/>
+              <button className="btn btn-amber btn-sm" onClick={()=>addFolder("sroot")}>✓</button>
+              <button className="btn btn-ghost btn-sm" onClick={()=>setAddingTo(null)}>✕</button>
+            </div>
+          : <button onClick={()=>{setAddingTo("sroot");setNewFolderName("");}} className="btn btn-ghost btn-sm" style={{margin:"4px 8px",fontSize:11}}>+ Add Folder</button>
+        }
+      </div>);
+    }
+    if(node.type==="folder"){
+      const open=expandedFolders[node.id]!==false;
+      return(<div key={node.id}>
+        <div style={{display:"flex",alignItems:"center",padding:`5px ${8+depth*14}px`,cursor:"pointer",gap:6}}
+          onClick={()=>toggleFolder(node.id)}>
+          <span style={{fontSize:10,color:"var(--text3)"}}>{open?"▾":"▸"}</span>
+          <span style={{fontSize:14}}>{open?"📂":"📁"}</span>
+          <span style={{fontFamily:"IBM Plex Mono,monospace",fontSize:13,color:"var(--text2)",flex:1}}>{node.name}</span>
+          <button onClick={e=>{e.stopPropagation();deleteFolder(node.id,parentId);}}
+            style={{background:"none",border:"none",color:"var(--text3)",cursor:"pointer",fontSize:11,opacity:0.5}}>✕</button>
+        </div>
+        {open&&<div>
+          {(node.children||[]).map(c=>renderTree(c,node.id,depth+1))}
+          {addingTo===node.id+"_snip"
+            ? <div style={{padding:`4px ${8+(depth+1)*14}px`,display:"flex",flexDirection:"column",gap:6}}>
+                <input autoFocus value={newSnippetName} onChange={e=>setNewSnippetName(e.target.value)}
+                  onKeyDown={e=>{if(e.key==="Escape")setAddingTo(null);}}
+                  placeholder="Snippet name…"
+                  style={{background:"var(--bg3)",border:"1px solid var(--amber)",borderRadius:4,padding:"4px 8px",color:"var(--text)",fontFamily:"IBM Plex Mono,monospace",fontSize:12,outline:"none"}}/>
+                <div style={{display:"flex",gap:6}}>
+                  <select value={editType} onChange={e=>setEditType(e.target.value)}
+                    style={{background:"var(--bg3)",border:"1px solid var(--border)",borderRadius:4,padding:"4px 6px",color:"var(--text)",fontFamily:"IBM Plex Mono,monospace",fontSize:11}}>
+                    <option value="text">Text</option>
+                    <option value="bullet">Bullet list</option>
+                    <option value="numbered">Numbered list</option>
+                    <option value="check">Checklist</option>
+                  </select>
+                  <button className="btn btn-amber btn-sm" onClick={()=>addSnippet(node.id)}>Add</button>
+                  <button className="btn btn-ghost btn-sm" onClick={()=>setAddingTo(null)}>✕</button>
+                </div>
+              </div>
+            : <button onClick={e=>{e.stopPropagation();setAddingTo(node.id+"_snip");setNewSnippetName("");setEditType("text");}}
+                className="btn btn-ghost btn-sm" style={{margin:`2px ${8+(depth+1)*14}px`,fontSize:11}}>+ Add Snippet</button>
+          }
+          {addingTo===node.id+"_folder"
+            ? <div style={{padding:`4px ${8+(depth+1)*14}px`,display:"flex",gap:6}}>
+                <input autoFocus value={newFolderName} onChange={e=>setNewFolderName(e.target.value)}
+                  onKeyDown={e=>{if(e.key==="Enter")addFolder(node.id);if(e.key==="Escape")setAddingTo(null);}}
+                  placeholder="Folder name…"
+                  style={{flex:1,background:"var(--bg3)",border:"1px solid var(--amber)",borderRadius:4,padding:"4px 8px",color:"var(--text)",fontFamily:"IBM Plex Mono,monospace",fontSize:12,outline:"none"}}/>
+                <button className="btn btn-amber btn-sm" onClick={()=>addFolder(node.id)}>✓</button>
+                <button className="btn btn-ghost btn-sm" onClick={()=>setAddingTo(null)}>✕</button>
+              </div>
+            : <button onClick={e=>{e.stopPropagation();setAddingTo(node.id+"_folder");setNewFolderName("");}}
+                className="btn btn-ghost btn-sm" style={{margin:`2px ${8+(depth+1)*14}px`,fontSize:11}}>+ Subfolder</button>
+          }
+        </div>}
+      </div>);
+    }
+    // Snippet node
+    const item = snippets.items[node.id];
+    return(<div key={node.id}
+      style={{padding:`5px ${8+depth*14}px`,display:"flex",alignItems:"center",gap:6,
+        background:editingId===node.id?"var(--bg3)":"transparent",cursor:"pointer",borderRadius:4}}
+      onClick={()=>{
+        if(editingId===node.id) return;
+        setEditingId(node.id);
+        setEditName(item?.name||node.name);
+        const c=item?.content;
+        const sep2 = String.fromCharCode(10);
+        setEditContent(typeof c==="string"?c:Array.isArray(c)?c.map(i=>i.text||"").join(sep2):"");
+      }}>
+      <span style={{fontSize:12}}>📝</span>
+      <span style={{fontFamily:"IBM Plex Mono,monospace",fontSize:12,color:editingId===node.id?"var(--amber)":"var(--text)",flex:1}}>{node.name}</span>
+      <button onClick={e=>{e.stopPropagation();deleteSnippet(node.id,parentId);}}
+        style={{background:"none",border:"none",color:"var(--text3)",cursor:"pointer",fontSize:11,opacity:0.5}}>✕</button>
+    </div>);
+  };
+
+  return(<div className="fade-in" style={{display:"flex",gap:0,height:"100%"}}>
+    {/* Left: tree */}
+    <div style={{width:"45%",borderRight:"1px solid var(--border)",overflowY:"auto",paddingTop:4}}>
+      <div style={{fontFamily:"IBM Plex Mono,monospace",fontSize:10,color:"var(--text3)",letterSpacing:1,textTransform:"uppercase",padding:"8px 10px 4px"}}>📝 Snippets Library</div>
+      {renderTree(snippets.tree)}
+    </div>
+
+    {/* Right: editor */}
+    <div style={{flex:1,padding:"12px",overflowY:"auto"}}>
+      {!editingId&&<div style={{color:"var(--text3)",fontFamily:"IBM Plex Mono,monospace",fontSize:12,textAlign:"center",paddingTop:40}}>
+        Tap a snippet to edit it
+      </div>}
+      {editingId&&(<div style={{display:"flex",flexDirection:"column",gap:10}}>
+        <input value={editName} onChange={e=>setEditName(e.target.value)}
+          style={{background:"var(--bg3)",border:"1px solid var(--amber)",borderRadius:6,padding:"8px 10px",
+            color:"var(--amber)",fontFamily:"Playfair Display,serif",fontSize:16,outline:"none"}}/>
+        <div style={{fontSize:11,color:"var(--text3)",fontFamily:"IBM Plex Mono,monospace"}}>
+          {snippets.items[editingId]?.type==="text"?"Plain text":"Items (one per line)"}
+        </div>
+        <textarea value={editContent} onChange={e=>setEditContent(e.target.value)} rows={10}
+          placeholder={snippets.items[editingId]?.type==="text"?"Type your text…":"One item per line…"}
+          style={{background:"var(--bg3)",border:"1px solid var(--border)",borderRadius:6,padding:"10px",
+            color:"var(--text)",fontFamily:"IBM Plex Mono,monospace",fontSize:13,outline:"none",
+            resize:"vertical",lineHeight:1.7}}/>
+        <button className="btn btn-amber" onClick={saveEdit}>Save</button>
+        <button className="btn btn-ghost btn-sm" onClick={()=>setEditingId(null)}>Cancel</button>
+      </div>)}
+    </div>
+  </div>);
+}
+
+// Snippet picker modal - opened from within an entry column
+function SnippetPickerModal(){
+  const {data,modal,setModal,update}=useApp();
+  const snippets = data.snippets || {tree:{id:"sroot",name:"Snippets",type:"folder",children:[]},items:{}};
+  const [expanded,setExpanded]=useState({"sroot":true});
+  const [search,setSearch]=useState("");
+
+  const toggle = id => setExpanded(prev=>({...prev,[id]:!prev[id]}));
+
+  const insert = (itemId) => {
+    const item = snippets.items[itemId];
+    if(!item) return;
+    const {entryId, col, currentBlocks, onInsert} = modal;
+    // Create a block from the snippet
+    const newBlock = {id:uid(), type:item.type,
+      content: typeof item.content==="string" ? item.content :
+        Array.isArray(item.content) ? [...item.content.map(i=>({...i,id:uid()}))] : ""
+    };
+    onInsert(newBlock);
+    setModal(null);
+  };
+
+  // Flatten all snippets for search
+  const allSnippets = Object.values(snippets.items||{});
+  const filtered = search.trim()
+    ? allSnippets.filter(s=>s.name.toLowerCase().includes(search.toLowerCase())||
+        (typeof s.content==="string"?s.content:s.content?.map(i=>i.text).join(" ")||"").toLowerCase().includes(search.toLowerCase()))
+    : null;
+
+  const renderTree = (node, depth=0) => {
+    if(node.type==="snippet"){
+      const item=snippets.items[node.id];
+      if(!item)return null;
+      const preview=typeof item.content==="string"?item.content:(item.content||[]).map(i=>i.text).join(", ");
+      return(<div key={node.id} onClick={()=>insert(node.id)}
+        style={{padding:`7px ${8+depth*12}px`,cursor:"pointer",borderRadius:6,marginBottom:2,
+          background:"var(--bg3)",border:"1px solid var(--border)"}}
+        onMouseEnter={e=>e.currentTarget.style.borderColor="var(--amber)"}
+        onMouseLeave={e=>e.currentTarget.style.borderColor="var(--border)"}>
+        <div style={{fontFamily:"IBM Plex Mono,monospace",fontSize:12,color:"var(--amber)",marginBottom:3}}>{item.name}</div>
+        {preview&&<div style={{fontSize:11,color:"var(--text3)",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{preview}</div>}
+      </div>);
+    }
+    if(node.id==="sroot"){
+      return <div>{(node.children||[]).map(c=>renderTree(c,0))}</div>;
+    }
+    // folder
+    const open=expanded[node.id]!==false;
+    return(<div key={node.id}>
+      <div onClick={()=>toggle(node.id)} style={{display:"flex",alignItems:"center",gap:6,
+        padding:`5px ${8+depth*12}px`,cursor:"pointer",color:"var(--text2)",fontFamily:"IBM Plex Mono,monospace",fontSize:12}}>
+        <span style={{fontSize:10}}>{open?"▾":"▸"}</span>
+        <span>{open?"📂":"📁"}</span>
+        <span>{node.name}</span>
+      </div>
+      {open&&<div style={{paddingLeft:8}}>{(node.children||[]).map(c=>renderTree(c,depth+1))}</div>}
+    </div>);
+  };
+
+  return(<div className="modal-overlay" onClick={()=>setModal(null)}>
+    <div className="modal" onClick={e=>e.stopPropagation()} style={{maxWidth:360,maxHeight:"80vh",display:"flex",flexDirection:"column"}}>
+      <h3>📝 Insert Snippet</h3>
+      <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search snippets…"
+        style={{background:"var(--bg3)",border:"1px solid var(--border)",borderRadius:6,padding:"7px 10px",
+          color:"var(--text)",fontFamily:"IBM Plex Mono,monospace",fontSize:12,outline:"none",marginBottom:10}}/>
+      <div style={{flex:1,overflowY:"auto"}}>
+        {filtered
+          ? filtered.length===0
+            ? <div style={{color:"var(--text3)",fontFamily:"IBM Plex Mono,monospace",fontSize:12,textAlign:"center",padding:"20px 0"}}>No snippets found</div>
+            : filtered.map(item=>(
+                <div key={item.id} onClick={()=>insert(item.id)}
+                  style={{padding:"8px 10px",cursor:"pointer",borderRadius:6,marginBottom:4,
+                    background:"var(--bg3)",border:"1px solid var(--border)"}}
+                  onMouseEnter={e=>e.currentTarget.style.borderColor="var(--amber)"}
+                  onMouseLeave={e=>e.currentTarget.style.borderColor="var(--border)"}>
+                  <div style={{fontFamily:"IBM Plex Mono,monospace",fontSize:12,color:"var(--amber)"}}>{item.name}</div>
+                </div>
+              ))
+          : renderTree(snippets.tree)
+        }
+      </div>
+      <div className="modal-btns" style={{marginTop:10}}>
+        <button className="btn btn-ghost" onClick={()=>setModal(null)}>Cancel</button>
+      </div>
+    </div>
+  </div>);
+}
+
+function TagBrowserView(){
+  const {data,setActiveId,setView,filterTag,setFilterTag,openEntry}=useApp();
+  // Only show entries that exist in the tree (not orphaned docs)
+  const allEntryIds=new Set(getAllEntries(data.tree));
+  const validEntries=Object.values(data.entries).filter(e=>allEntryIds.has(e.id));
+  const tags=[...new Set(validEntries.flatMap(e=>
+    (e.colorTags||[]).filter(ct=>ct.text).map(ct=>ct.text)
+  ))].sort();
+  const untagged=validEntries.filter(e=>!(e.colorTags||[]).some(ct=>ct.text));
+
+  // Get entries for selected tag
+  const tagEntries=filterTag&&filterTag!=="__untagged__"
+    ? validEntries.filter(e=>(e.colorTags||[]).some(ct=>ct.text===filterTag))
+    : [];
+
+  // Find path of an entry in tree
+  const findPath=(node,id,path=[])=>{
+    if(node.id===id) return path;
+    for(const c of node.children||[]){const r=findPath(c,id,[...path,node.name]);if(r)return r;}
+    return null;
+  };
+
+  return(<div className="fade-in">
+    <div style={{fontFamily:"IBM Plex Mono,monospace",fontSize:11,color:"var(--text3)",marginBottom:12,letterSpacing:1,textTransform:"uppercase"}}>
+      {filterTag ? <span style={{cursor:"pointer",color:"var(--amber)"}} onClick={()=>setFilterTag("")}>← All Tags</span> : "Tags"}
+    </div>
+
+    {!filterTag&&(<div>
+      {tags.length===0&&<div className="empty"><div className="empty-icon">🏷</div><p>No tags yet. Add tags to your entries.</p></div>}
+      <div style={{display:"flex",flexDirection:"column",gap:8}}>
+        {tags.map(t=>{
+          const count=Object.values(data.entries).filter(e=>e.tags?.includes(t)).length;
+          return(<div key={t} onClick={()=>setFilterTag(t)}
+            style={{display:"flex",alignItems:"center",justifyContent:"space-between",
+              background:"var(--bg2)",border:"1px solid var(--border)",borderRadius:8,
+              padding:"10px 14px",cursor:"pointer"}}>
+            <div style={{display:"flex",alignItems:"center",gap:8}}>
+              <span style={{fontSize:14}}>🏷</span>
+              <span style={{fontFamily:"IBM Plex Mono,monospace",fontSize:13,color:"var(--amber)"}}>{t}</span>
+            </div>
+            <span style={{fontFamily:"IBM Plex Mono,monospace",fontSize:11,color:"var(--text3)",
+              background:"var(--bg3)",padding:"2px 8px",borderRadius:10}}>{count}</span>
+          </div>);
+        })}
+        {untagged.length>0&&<div onClick={()=>setFilterTag("__untagged__")}
+          style={{display:"flex",alignItems:"center",justifyContent:"space-between",
+            background:"var(--bg2)",border:"1px solid var(--border)",borderRadius:8,
+            padding:"10px 14px",cursor:"pointer",opacity:0.6}}>
+          <div style={{display:"flex",alignItems:"center",gap:8}}>
+            <span style={{fontSize:14}}>📄</span>
+            <span style={{fontFamily:"IBM Plex Mono,monospace",fontSize:13,color:"var(--text2)"}}>Untagged</span>
+          </div>
+          <span style={{fontFamily:"IBM Plex Mono,monospace",fontSize:11,color:"var(--text3)",
+            background:"var(--bg3)",padding:"2px 8px",borderRadius:10}}>{untagged.length}</span>
+        </div>}
+      </div>
+    </div>)}
+
+    {filterTag&&filterTag!=="__untagged__"&&(<div>
+      <div style={{fontFamily:"Playfair Display,serif",fontSize:16,color:"var(--amber)",marginBottom:12}}>
+        🏷 {filterTag} <span style={{fontSize:12,color:"var(--text3)",fontFamily:"IBM Plex Mono,monospace"}}>({tagEntries.length})</span>
+      </div>
+      <div className="search-results">
+        {tagEntries.map(entry=>{
+          const path=findPath(data.tree,entry.id)||[];
+          return(<div key={entry.id} className="search-result"
+            onClick={()=>{openEntry(entry.id);setFilterTag("");}}>
+            <div style={{fontFamily:"Playfair Display,serif",fontSize:14,color:"var(--text)"}}>{entry.name}</div>
+            {path.length>0&&<div style={{fontSize:11,color:"var(--text3)",fontFamily:"IBM Plex Mono,monospace",marginTop:3}}>{path.join(" › ")}</div>}
+            <div style={{display:"flex",gap:4,marginTop:5,flexWrap:"wrap",alignItems:"center"}}>
+              {(entry.colorTags||[]).map(ct=>{const c=COLOR_TAGS.find(x=>x.id===ct.color);return(<span key={ct.id} style={{background:c?c.bg:"var(--bg3)",color:c?c.text:"var(--text)",border:`1px solid ${c?c.text+"44":"var(--border)"}`,borderRadius:20,padding:"2px 8px",fontSize:11,fontFamily:"IBM Plex Mono,monospace"}}>{ct.text||"●"}</span>);})}
+              {(entry.colorTags||[]).map(ct=>{
+                const c=COLOR_TAGS.find(x=>x.id===ct.color);
+                return(<span key={ct.id} style={{display:"inline-flex",alignItems:"center",gap:3,
+                  background:c?c.bg:"var(--bg4)",color:c?c.text:"var(--text)",
+                  border:`1px solid ${c?c.text+"44":"var(--border)"}`,
+                  borderRadius:20,padding:ct.text?"2px 8px 2px 6px":"3px 6px",fontSize:11}}>
+                  {c&&<span style={{width:7,height:7,borderRadius:"50%",background:c.text,display:"inline-block"}}/>}
+                  {ct.text&&<span style={{fontFamily:"IBM Plex Mono,monospace"}}>{ct.text}</span>}
+                </span>);
+              })}
+            </div>
+          </div>);
+        })}
+      </div>
+    </div>)}
+
+    {filterTag==="__untagged__"&&(<div>
+      <div style={{fontFamily:"Playfair Display,serif",fontSize:16,color:"var(--text2)",marginBottom:12}}>
+        📄 Untagged <span style={{fontSize:12,color:"var(--text3)",fontFamily:"IBM Plex Mono,monospace"}}>({untagged.length})</span>
+      </div>
+      <div className="search-results">
+        {untagged.map(entry=>(<div key={entry.id} className="search-result"
+          onClick={()=>{openEntry(entry.id);setFilterTag("");}}>
+          <div style={{fontFamily:"Playfair Display,serif",fontSize:14,color:"var(--text)"}}>{entry.name}</div>
+        </div>))}
+      </div>
+    </div>)}
+  </div>);
+}
+
+function extractText(fields){
+  if(!fields) return "";
+  return Object.entries(fields).map(([col,blocks])=>{
+    if(!blocks||!blocks.length) return "";
+    return col+": "+blocks.map(b=>{
+      if(b.type==="text") return typeof b.content==="string" ? b.content : "";
+      if(b.type==="table") return (b.content?.headers||[]).join(" ")+" "+(b.content?.rows||[]).flat().join(" ");
+      if(b.type==="mindmap") return (b.mindmap?.center||"")+" "+(b.mindmap?.nodes||[]).map(n=>n.text||"").join(" ");
+      const items = Array.isArray(b.content) ? b.content : [];
+      return items.map(it=>it.text||"").join(" ");
+    }).join(" ");
+  }).join(" | ");
+}
+
+function getSnippet(fields, q){
+  if(!fields) return null;
+  for(const [col,blocks] of Object.entries(fields)){
+    const text = (blocks||[]).map(b=>{
+      if(b.type==="text") return typeof b.content==="string" ? b.content : "";
+      if(b.type==="table") return (b.content?.rows||[]).flat().join(" ");
+      const items = Array.isArray(b.content) ? b.content : [];
+      return items.map(it=>it.text||"").join(" ");
+    }).join(" ");
+    const idx = text.toLowerCase().indexOf(q);
+    if(idx>=0){
+      const start=Math.max(0,idx-30);
+      const snippet=text.slice(start,idx+q.length+40).trim();
+      return {col, snippet: (start>0?"…":"")+snippet+"…"};
+    }
+  }
+  return null;
+}
+
+function SearchView(){
+  const {data,searchQ,setActiveId,setView,setSearchQ,filterTag,setFilterTag,openEntry}=useApp();
+  const tags=[...new Set(Object.values(data.entries).flatMap(e=>e.tags||[]))].sort();
+  const q=searchQ.toLowerCase().trim();
+  const results=[];
+  const walk=(node,path=[])=>{
+    const p=[...path,node.name];
+    if(node.type==="entry"){
+      const entry=data.entries[node.id];
+      const allText=extractText(entry?.fields);
+      const nameMatch=node.name.toLowerCase().includes(q);
+      const tagMatch=entry?.tags?.some(t=>t.toLowerCase().includes(q));
+      const contentMatch=allText.toLowerCase().includes(q);
+      if(nameMatch||tagMatch||contentMatch){
+        const snippet=!nameMatch&&!tagMatch ? getSnippet(entry?.fields,q) : null;
+        results.push({node,path:p.slice(0,-1),entry,snippet});
+      }
+    }
+    (node.children||[]).forEach(c=>walk(c,p));
+  };
+  walk(data.tree);
+  const filtered=filterTag?results.filter(r=>(r.entry?.colorTags||[]).some(ct=>ct.text===filterTag)):results;
+  return(<div className="fade-in">
+    <div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:12,alignItems:"center"}}>
+      {tags.map(t=><span key={t} className={`filter-tag${filterTag===t?" active":""}`} onClick={()=>setFilterTag(filterTag===t?"":t)}>{t}</span>)}
+    </div>
+    {filtered.length===0
+      ?<div className="empty"><div className="empty-icon">🔍</div><p>No results for "<strong>{searchQ}</strong>"</p></div>
+      :<div className="search-results">{filtered.map(({node,path,entry,snippet})=>(
+        <div key={node.id} className="search-result" onClick={()=>{openEntry(node.id);setSearchQ("");}}>
+          <div style={{fontFamily:"Playfair Display,serif",fontSize:14,color:"var(--text)"}}>{node.name}</div>
+          <div style={{fontSize:11,color:"var(--text3)",fontFamily:"IBM Plex Mono,monospace",marginTop:3}}>{path.join(" › ")}</div>
+          {snippet&&<div style={{fontSize:11,color:"var(--text2)",marginTop:4,background:"var(--bg3)",padding:"4px 8px",borderRadius:4,borderLeft:"2px solid var(--amber)"}}>
+            <span style={{color:"var(--amber)",fontFamily:"IBM Plex Mono,monospace",fontSize:10}}>{snippet.col}: </span>{snippet.snippet}
+          </div>}
+          {(entry?.colorTags||[]).length>0&&<div style={{display:"flex",gap:4,marginTop:5,flexWrap:"wrap"}}>{(entry.colorTags||[]).map(ct=>{const c=COLOR_TAGS.find(x=>x.id===ct.color);return(<span key={ct.id} style={{background:c?c.bg:"var(--bg3)",color:c?c.text:"var(--text)",border:`1px solid ${c?c.text+"44":"var(--border)"}`,borderRadius:20,padding:"2px 8px",fontSize:11,fontFamily:"IBM Plex Mono,monospace"}}>{ct.text||"●"}</span>);})}</div>}
+        </div>
+      ))}</div>}
+  </div>);
+}
+
+function CompareView(){
+  const {data,compareIds,setCompareIds,setShowCompare,setView}=useApp();
+  const [visCols,setVisCols]=useState(data.globalColumns);
+  const entries=compareIds.map(id=>data.entries[id]).filter(Boolean);
+  const renderBlocks=blocks=>{
+    if(!blocks||!blocks.length)return <span style={{color:"var(--text3)",fontStyle:"italic"}}>—</span>;
+    return blocks.map(b=>{
+      if(b.type==="text")return <div key={b.id} style={{marginBottom:4,fontSize:13,lineHeight:1.6}}>{b.content||"—"}</div>;
+      if(b.type==="table"){const rows=b.content?.rows||[];const headers=b.content?.headers||[];return(
+        <div key={b.id} style={{overflowX:"auto"}}>
+          <table style={{borderCollapse:"collapse",width:"100%",fontSize:12}}>
+            <thead><tr>{headers.map((h,i)=><th key={i} style={{border:"1px solid var(--border)",padding:"3px 7px",background:"var(--bg3)",color:"var(--amber)",textAlign:"left",whiteSpace:"nowrap"}}>{h}</th>)}</tr></thead>
+            <tbody>{rows.map((row,ri)=><tr key={ri}>{row.map((cell,ci)=><td key={ci} style={{border:"1px solid var(--border)",padding:"3px 7px",fontSize:12}}>{cell}</td>)}</tr>)}</tbody>
+          </table>
+        </div>
+      );}
+      if(b.type==="mindmap"){const mm=b.mindmap||{center:"Topic",nodes:[],layout:"radial"};const W=260,H=180,cx=W/2,cy=H/2;
+        const pos={};const roots=(mm.nodes||[]).filter(n=>!n.parent);
+        roots.forEach((n,i)=>{const a=(2*Math.PI*i/roots.length)-Math.PI/2;pos[n.id]={x:cx+80*Math.cos(a),y:cy+60*Math.sin(a)};});
+        const walk=(pid,depth)=>{const ch=(mm.nodes||[]).filter(n=>n.parent===pid);ch.forEach((n,i)=>{const pa=pos[pid]||{x:cx,y:cy};const a=Math.atan2(pa.y-cy,pa.x-cx)+(i-ch.length/2)*0.5;const r=50+depth*40;pos[n.id]={x:pa.x+r*Math.cos(a),y:pa.y+r*Math.sin(a)};walk(n.id,depth+1);});};
+        roots.forEach(n=>walk(n.id,1));
+        return(<div key={b.id} style={{border:"1px solid var(--border)",borderRadius:6,overflow:"hidden",background:"var(--bg3)"}}>
+          <svg width="100%" viewBox={`0 0 ${W} ${H}`} style={{display:"block",minHeight:120}}>
+            {(mm.nodes||[]).map(n=>{const np=pos[n.id];if(!np)return null;return<line key={`l${n.id}`} x1={cx} y1={cy} x2={np.x} y2={np.y} stroke="var(--border)" strokeWidth="1.5"/>; })}
+            {(mm.nodes||[]).map(n=>{const np=pos[n.id];if(!np)return null;return(<g key={n.id}>
+              <circle cx={np.x} cy={np.y} r={18} fill="var(--bg4)" stroke="var(--amber)" strokeWidth="1.5"/>
+              <text x={np.x} y={np.y+4} textAnchor="middle" fill="var(--text)" fontSize={8} style={{pointerEvents:"none",userSelect:"none"}}>{n.text}</text>
+            </g>);})}
+            <circle cx={cx} cy={cy} r={26} fill="var(--amber-dim)" stroke="var(--amber)" strokeWidth={2}/>
+            <text x={cx} y={cy+4} textAnchor="middle" fill="var(--amber)" fontSize={9} fontWeight="bold" style={{pointerEvents:"none",userSelect:"none"}}>{mm.center}</text>
+          </svg>
+        </div>);
+      }
+      return <div key={b.id}>{(b.content||[]).map((it,i)=><div key={it.id} style={{display:"flex",gap:6,fontSize:13,marginBottom:2}}>
+        <span style={{color:"var(--amber)",fontFamily:"IBM Plex Mono,monospace",minWidth:18,flexShrink:0}}>{b.type==="check"?(it.checked?"☑":"☐"):getPrefix(b.type,i)}</span>
+        <span>{it.text||"—"}</span>
+      </div>)}</div>;
+    });
+  };
+  return(<div className="fade-in">
+    <div style={{display:"flex",flexWrap:"wrap",gap:5,marginBottom:14}}>
+      {data.globalColumns.map(col=><span key={col} className={`filter-tag${visCols.includes(col)?" active":""}`} onClick={()=>setVisCols(v=>v.includes(col)?v.filter(c=>c!==col):[...v,col])}>{col}</span>)}
+    </div>
+    <div className="compare-table-wrap"><table className="compare-table">
+      <thead><tr><th>Field</th>{entries.map(e=><th key={e.id}>{e.name}</th>)}</tr></thead>
+      <tbody>
+        {visCols.map(col=><tr key={col}>
+          <td style={{color:"var(--amber)",fontFamily:"IBM Plex Mono,monospace",fontSize:11,textTransform:"uppercase"}}>{col}</td>
+          {entries.map(e=><td key={e.id}>{renderBlocks(e.fields?.[col])}</td>)}
+        </tr>)}
+        <tr>
+          <td style={{color:"var(--text3)",fontFamily:"IBM Plex Mono,monospace",fontSize:11}}>Tags</td>
+          {entries.map(e=><td key={e.id}>
+            <div style={{display:"flex",flexWrap:"wrap",gap:4}}>
+              {(e.colorTags||[]).map(ct=>{const c=COLOR_TAGS.find(x=>x.id===ct.color);return(
+                <span key={ct.id} style={{background:c?c.bg:"var(--bg3)",color:c?c.text:"var(--text)",
+                  border:`1px solid ${c?c.text+"44":"var(--border)"}`,borderRadius:20,
+                  padding:"2px 8px",fontSize:11,fontFamily:"IBM Plex Mono,monospace"}}>{ct.text||"●"}</span>
+              );})}
+            </div>
+          </td>)}
+        </tr>
+      </tbody>
+    </table></div>
+  </div>);
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// TREE NODE
+// ════════════════════════════════════════════════════════════════════════════
+function TreeNode({node,depth=0,parentId="root"}){
+  const {data,activeId,setActiveId,setView,setSearchQ,showCompare,compareIds,handleSelectEntry,update,setModal,openEntry}=useApp();
+  const [open,setOpen]=useState(depth<2);
+  const isFolder=node.type==="folder",isActive=activeId===node.id&&!showCompare,isChecked=compareIds.includes(node.id);
+  const handleClick=()=>{if(showCompare&&!isFolder){handleSelectEntry(node.id);return;}if(isFolder)setOpen(o=>!o);else openEntry(node.id);if(isFolder){setActiveId(node.id);setView("node");setSearchQ("");}};
+
+  const reorder=dir=>update(prev=>{
+    const parent=findNode(prev.tree,parentId);
+    if(!parent)return prev;
+    const siblings=parent.children||[];
+    const idx=siblings.findIndex(c=>c.id===node.id);
+    if(idx<0)return prev;
+    const toIdx=idx+dir;
+    if(toIdx<0||toIdx>=siblings.length)return prev;
+    return{...prev,tree:reorderChildren(prev.tree,parentId,idx,toIdx)};
+  });
+
+  const entry=!isFolder?data.entries[node.id]:null;
+  const entryColorId=entry?.rowColor||"none";
+  const entryColor=ENTRY_COLORS.find(c=>c.id===entryColorId)||ENTRY_COLORS[0];
+  const [showColorDots,setShowColorDots]=useState(false);
+
+  const setRowColor=colorId=>update(prev=>({...prev,entries:{...prev.entries,[node.id]:{...prev.entries[node.id],rowColor:colorId}}}));
+
+  const rowBg = isActive ? "var(--bg4)" : (entryColorId!=="none" ? entryColor.bg : "transparent");
+  const rowColor = isActive ? "var(--amber)" : (entryColorId!=="none" ? entryColor.text : "var(--text)");
+
+  return(<div>
+    <div style={{display:"flex",alignItems:"center",position:"relative"}}>
+      <div className={`tree-row${isActive?" active":""}${isChecked?" active":""}`}
+        style={{paddingLeft:8+depth*16,flex:1,background:rowBg,color:rowColor,borderRadius:4}} onClick={handleClick}>
+        {isFolder?<span className="tree-toggle">{open?"▾":"▸"}</span>:<span className="tree-toggle">{showCompare&&<input type="checkbox" className="entry-select-check" checked={isChecked} onChange={()=>handleSelectEntry(node.id)} onClick={e=>e.stopPropagation()}/>}</span>}
+        <span className="tree-icon">{isFolder?(open?"📂":"📁"):"📄"}</span>
+        <span className="tree-label">{node.name}</span>
+        {!showCompare&&isFolder&&<span className="tree-actions"><button className="tree-btn" onClick={e=>{e.stopPropagation();setModal({type:"add",parentId:node.id});}}>+</button></span>}
+        <span style={{marginLeft:"auto",display:"flex",alignItems:"center",gap:4}}>
+          {!isFolder&&entryColorId!=="none"&&<span style={{width:7,height:7,borderRadius:"50%",background:entryColor.text,flexShrink:0}}/>}
+          {!isFolder&&!showCompare&&<button onPointerDown={e=>{e.stopPropagation();e.preventDefault();setShowColorDots(v=>!v);}}
+            style={{background:"none",border:"none",cursor:"pointer",color:entryColorId!=="none"?entryColor.text:"var(--text3)",fontSize:12,padding:"0 4px",lineHeight:1,opacity:0.7}}>⬤</button>}
+        </span>
+      </div>
+      {showColorDots&&(<div style={{position:"absolute",right:0,top:"100%",background:"var(--bg2)",border:"1px solid var(--border)",borderRadius:8,padding:8,display:"flex",gap:5,flexWrap:"wrap",zIndex:200,width:140,boxShadow:"0 4px 20px rgba(0,0,0,.5)"}}>
+        {ENTRY_COLORS.map(c=>(<button key={c.id} onPointerDown={e=>{e.stopPropagation();e.preventDefault();setRowColor(c.id);setShowColorDots(false);}}
+          style={{width:22,height:22,borderRadius:"50%",background:c.id==="none"?"var(--bg4)":c.bg,
+            border:c.id===entryColorId?"2px solid var(--amber)":"1px solid var(--border)",cursor:"pointer"}}
+          title={c.id==="none"?"Default":c.id}>{c.id==="none"&&<span style={{fontSize:9,color:"var(--text3)"}}>✕</span>}</button>))}
+      </div>)}
+      {!showCompare&&node.id!=="root"&&<div style={{display:"flex",flexDirection:"column",flexShrink:0}}>
+        <button onPointerDown={e=>{e.stopPropagation();e.preventDefault();reorder(-1);}} style={{background:"none",border:"none",cursor:"pointer",color:"var(--text3)",fontSize:9,padding:"2px 6px",lineHeight:1,touchAction:"none"}}>▲</button>
+        <button onPointerDown={e=>{e.stopPropagation();e.preventDefault();reorder(1);}}  style={{background:"none",border:"none",cursor:"pointer",color:"var(--text3)",fontSize:9,padding:"2px 6px",lineHeight:1,touchAction:"none"}}>▼</button>
+      </div>}
+    </div>
+    {isFolder&&open&&(node.children||[]).map(c=><TreeNode key={c.id} node={c} depth={depth+1} parentId={node.id}/>)}
+  </div>);
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// MODALS
+// ════════════════════════════════════════════════════════════════════════════
+// ── Template Modal ──────────────────────────────────────────────────────────
+function TemplateModal(){
+  const {data,update,modal,setModal,openEntry}=useApp();
+  const [tab,setTab]         = useState("browse");
+  const [name,setName]       = useState("");
+  const [cols,setCols]       = useState("");
+  const [step,setStep]       = useState("list");  // "list" | "configure"
+  const [chosen,setChosen]   = useState(null);
+  const [entryName,setEntryName] = useState("");
+  const [folderId,setFolderId]   = useState("root");
+  const templates = data.templates||[];
+  const folders   = [];
+  function collectFolders(n,depth=0){if(n.type==="folder")folders.push({node:n,depth});(n.children||[]).forEach(c=>collectFolders(c,depth+1));}
+  collectFolders(data.tree);
+
+  const saveTemplate=()=>{
+    const n=name.trim();
+    if(!n){alert("Enter a template name.");return;}
+    const columns=cols.split(",").map(c=>c.trim()).filter(Boolean);
+    if(!columns.length){alert("Enter at least one column.");return;}
+    update(prev=>({...prev,templates:[...(prev.templates||[]),{id:uid(),name:n,columns}]}));
+    setName(""); setCols(""); setTab("browse");
+  };
+
+  const deleteTemplate=id=>update(prev=>({...prev,templates:(prev.templates||[]).filter(t=>t.id!==id)}));
+
+  const createEntry=()=>{
+    if(!entryName.trim()){alert("Enter a name for the entry.");return;}
+    const newId=uid();
+    // Entry gets template columns as its own fields only
+    // Global columns stay untouched — other entries not affected
+    const fields=Object.fromEntries(chosen.columns.map(c=>[c,[]]));
+    update(prev=>({...prev,
+      tree:updateNodeTree(prev.tree,folderId,f=>({...f,children:[...(f.children||[]),{id:newId,name:entryName.trim(),type:"entry"}]})),
+      entries:{...prev.entries,[newId]:{id:newId,name:entryName.trim(),fields,colorTags:[],templateColumns:chosen.columns}},
+    }));
+    openEntry(newId);
+    setModal(null);
+  };
+
+  return(<div className="modal-overlay" onClick={()=>setModal(null)}>
+    <div className="modal" onClick={e=>e.stopPropagation()} style={{maxWidth:360}}>
+      <h3>📋 Templates</h3>
+      <div style={{display:"flex",gap:6,marginBottom:14}}>
+        <button onClick={()=>{setTab("browse");setStep("list");}} className={`btn btn-sm ${tab==="browse"?"btn-amber":"btn-ghost"}`} style={{flex:1}}>Browse</button>
+        <button onClick={()=>setTab("create")} className={`btn btn-sm ${tab==="create"?"btn-amber":"btn-ghost"}`} style={{flex:1}}>+ Create</button>
+      </div>
+
+      {tab==="browse"&&step==="list"&&(<div style={{display:"flex",flexDirection:"column",gap:8}}>
+        {templates.length===0&&<div style={{color:"var(--text3)",fontFamily:"IBM Plex Mono,monospace",fontSize:12,textAlign:"center",padding:"20px 0"}}>No templates yet. Go to + Create to make one!</div>}
+        {templates.map(t=>(<div key={t.id} style={{background:"var(--bg3)",borderRadius:8,padding:"10px 12px",border:"1px solid var(--border)"}}>
+          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:4}}>
+            <span style={{fontFamily:"Playfair Display,serif",fontSize:14,color:"var(--amber)"}}>{t.name}</span>
+            <button onClick={()=>deleteTemplate(t.id)} style={{background:"none",border:"none",color:"var(--text3)",cursor:"pointer",fontSize:12}}>✕</button>
+          </div>
+          <div style={{fontSize:11,color:"var(--text3)",fontFamily:"IBM Plex Mono,monospace",marginBottom:8}}>{t.columns.join(" · ")}</div>
+          <button className="btn btn-amber btn-sm" style={{width:"100%"}} onClick={()=>{setChosen(t);setEntryName("");setFolderId("root");setStep("configure");}}>
+            Use this template →
+          </button>
+        </div>))}
+      </div>)}
+
+      {tab==="browse"&&step==="configure"&&(<div>
+        <button onClick={()=>setStep("list")} style={{background:"none",border:"none",color:"var(--amber)",cursor:"pointer",fontFamily:"IBM Plex Mono,monospace",fontSize:12,marginBottom:10,padding:0}}>← Back</button>
+        <div style={{fontSize:12,color:"var(--text2)",fontFamily:"IBM Plex Mono,monospace",marginBottom:10}}>
+          Template: <span style={{color:"var(--amber)"}}>{chosen?.name}</span>
+        </div>
+        <input placeholder="Entry name…" value={entryName} onChange={e=>setEntryName(e.target.value)}
+          autoFocus
+          style={{width:"100%",background:"var(--bg3)",border:"1px solid var(--amber)",borderRadius:6,padding:"8px 10px",
+            color:"var(--text)",fontFamily:"IBM Plex Mono,monospace",fontSize:13,outline:"none",marginBottom:10}}/>
+        <div style={{fontSize:11,color:"var(--text3)",fontFamily:"IBM Plex Mono,monospace",marginBottom:6,textTransform:"uppercase"}}>Choose folder:</div>
+        <div className="folder-picker" style={{marginBottom:12,maxHeight:180,overflowY:"auto"}}>
+          {folders.map(({node:f,depth})=>(
+            <div key={f.id} className={`fp-row${folderId===f.id?" selected":""}`}
+              style={{paddingLeft:10+depth*14}} onClick={()=>setFolderId(f.id)}>
+              <span>{folderId===f.id?"📂":"📁"}</span><span>{f.name}</span>
+            </div>
+          ))}
+        </div>
+        <button className="btn btn-amber" style={{width:"100%"}} onClick={createEntry}>Create Entry</button>
+      </div>)}
+
+      {tab==="create"&&(<div style={{display:"flex",flexDirection:"column",gap:10}}>
+        <input placeholder="Template name…" value={name} onChange={e=>setName(e.target.value)}
+          style={{background:"var(--bg3)",border:"1px solid var(--border)",borderRadius:6,padding:"8px 10px",
+            color:"var(--text)",fontFamily:"IBM Plex Mono,monospace",fontSize:13,outline:"none"}}/>
+        <div>
+          <div style={{fontSize:11,color:"var(--text3)",fontFamily:"IBM Plex Mono,monospace",marginBottom:4}}>COLUMNS (comma separated)</div>
+          <textarea value={cols} onChange={e=>setCols(e.target.value)} rows={3}
+            placeholder="e.g. Definition, Symptoms, Treatment"
+            style={{width:"100%",background:"var(--bg3)",border:"1px solid var(--border)",borderRadius:6,
+              padding:"8px 10px",color:"var(--text)",fontFamily:"IBM Plex Mono,monospace",fontSize:12,
+              outline:"none",resize:"vertical"}}/>
+        </div>
+        <button className="btn btn-amber" onClick={saveTemplate}>Save Template</button>
+      </div>)}
+
+      <div className="modal-btns" style={{marginTop:12}}>
+        <button className="btn btn-ghost" onClick={()=>setModal(null)}>Close</button>
+      </div>
+    </div>
+  </div>);
+}
+
+
+// ── Duplicate Modal ──────────────────────────────────────────────────────────
+function DuplicateModal(){
+  const {data,update,modal,setModal,openEntry}=useApp();
+  const entry=data.entries[modal.entryId];
+  const [selectedFolderId,setSelectedFolderId]=useState("root");
+  const folders=[];
+  function collectFolders(n,depth=0){if(n.type==="folder")folders.push({node:n,depth});(n.children||[]).forEach(c=>collectFolders(c,depth+1));}
+  collectFolders(data.tree);
+
+  const doDuplicate=()=>{
+    if(!entry)return;
+    const newId=uid();
+    const newEntry={...entry,id:newId,name:entry.name+" (copy)",
+      fields:Object.fromEntries(Object.entries(entry.fields||{}).map(([col,blocks])=>[col,blocks.map(b=>({...b,id:uid()}))]))};
+    const newNode={id:newId,name:newEntry.name,type:"entry"};
+    update(prev=>({
+      ...prev,
+      tree:updateNodeTree(prev.tree,selectedFolderId,f=>({...f,children:[...(f.children||[]),newNode]})),
+      entries:{...prev.entries,[newId]:newEntry},
+    }));
+    setModal(null);
+    openEntry(newId);
+  };
+
+  return(<div className="modal-overlay" onClick={()=>setModal(null)}>
+    <div className="modal" onClick={e=>e.stopPropagation()}>
+      <h3>📄 Duplicate "{entry?.name}"</h3>
+      <div style={{fontSize:12,color:"var(--text3)",fontFamily:"IBM Plex Mono,monospace",marginBottom:8}}>SELECT DESTINATION FOLDER:</div>
+      <div className="folder-picker">
+        {folders.map(({node:f,depth})=>(
+          <div key={f.id} className={`fp-row${selectedFolderId===f.id?" selected":""}`} style={{paddingLeft:12+depth*14}} onClick={()=>setSelectedFolderId(f.id)}>
+            <span>{selectedFolderId===f.id?"📂":"📁"}</span><span>{f.name}</span>
+          </div>
+        ))}
+      </div>
+      <div className="modal-btns">
+        <button className="btn btn-ghost" onClick={()=>setModal(null)}>Cancel</button>
+        <button className="btn btn-amber" onClick={doDuplicate}>Duplicate here</button>
+      </div>
+    </div>
+  </div>);
+}
+
+function AddModal(){
+  const {data,update,modal,setModal,setActiveId,setView}=useApp();
+  const [name,setName]=useState(""); const [type,setType]=useState("entry");
+  const inputRef=useRef();
+  useEffect(()=>{const t=setTimeout(()=>inputRef.current?.focus(),100);return()=>clearTimeout(t);},[]);
+  const doAdd=()=>{
+    if(!name.trim())return;
+    const newId=uid();
+    const newNode=type==="folder"?{id:newId,name:name.trim(),type:"folder",children:[]}:{id:newId,name:name.trim(),type:"entry"};
+    update(prev=>{
+      const newTree=updateNodeTree(prev.tree,modal.parentId,n=>({...n,children:[...(n.children||[]),newNode]}));
+      const newEntries=type==="entry"?{...prev.entries,[newId]:{id:newId,name:name.trim(),fields:prev.globalColumns.reduce((a,c)=>({...a,[c]:[]}),{}),tags:[]}}:prev.entries;
+      return{...prev,tree:newTree,entries:newEntries};
+    });
+    setModal(null);if(type==="entry"){setActiveId(newId);setView("node");}
+  };
+  return(<div className="modal-overlay" onClick={()=>setModal(null)}>
+    <div className="modal" onClick={e=>e.stopPropagation()}>
+      <h3>Add New Item</h3>
+      <select value={type} onChange={e=>setType(e.target.value)}><option value="entry">📄 Entry</option><option value="folder">📁 Folder</option></select>
+      <input ref={inputRef} placeholder="Name…" value={name} onChange={e=>setName(e.target.value)} onKeyDown={e=>e.key==="Enter"&&doAdd()}/>
+      <div className="modal-btns"><button className="btn btn-ghost" onClick={()=>setModal(null)}>Cancel</button><button className="btn btn-amber" onClick={doAdd}>Add</button></div>
+    </div>
+  </div>);
+}
+
+function RenameModal(){
+  const {data,update,modal,setModal}=useApp();
+  const node=findNode(data.tree,modal.nodeId);
+  const [name,setName]=useState(node?.name||"");
+  const inputRef=useRef();
+  useEffect(()=>{const t=setTimeout(()=>inputRef.current?.focus(),100);return()=>clearTimeout(t);},[]);
+  const doRename=()=>{
+    if(!name.trim())return;
+    update(prev=>{const newTree=updateNodeTree(prev.tree,modal.nodeId,n=>({...n,name:name.trim()}));const newEntries=prev.entries[modal.nodeId]?{...prev.entries,[modal.nodeId]:{...prev.entries[modal.nodeId],name:name.trim()}}:prev.entries;return{...prev,tree:newTree,entries:newEntries};});
+    setModal(null);
+  };
+  return(<div className="modal-overlay" onClick={()=>setModal(null)}>
+    <div className="modal" onClick={e=>e.stopPropagation()}>
+      <h3>Rename</h3>
+      <input ref={inputRef} value={name} onChange={e=>setName(e.target.value)} onKeyDown={e=>e.key==="Enter"&&doRename()}/>
+      <div className="modal-btns"><button className="btn btn-ghost" onClick={()=>setModal(null)}>Cancel</button><button className="btn btn-amber" onClick={doRename}>Rename</button></div>
+    </div>
+  </div>);
+}
+
+function AddColModal(){
+  const {update,setModal}=useApp();
+  const [name,setName]=useState("");
+  const inputRef=useRef();
+  useEffect(()=>{const t=setTimeout(()=>inputRef.current?.focus(),100);return()=>clearTimeout(t);},[]);
+  const doAdd=()=>{
+    if(!name.trim())return;
+    const col=name.trim();
+    update(prev=>({...prev,globalColumns:[...prev.globalColumns,col],entries:Object.fromEntries(Object.entries(prev.entries).map(([id,e])=>[id,{...e,fields:{...e.fields,[col]:[]}}]))}));
+    setModal(null);
+  };
+  return(<div className="modal-overlay" onClick={()=>setModal(null)}>
+    <div className="modal" onClick={e=>e.stopPropagation()}>
+      <h3>Add Column</h3>
+      <input ref={inputRef} placeholder="Column name…" value={name} onChange={e=>setName(e.target.value)} onKeyDown={e=>e.key==="Enter"&&doAdd()}/>
+      <div className="modal-btns"><button className="btn btn-ghost" onClick={()=>setModal(null)}>Cancel</button><button className="btn btn-amber" onClick={doAdd}>Add</button></div>
+    </div>
+  </div>);
+}
+
+function MoveModal(){
+  const {data,update,modal,setModal}=useApp();
+  const isCopy=modal.isCopy; const nodeId=modal.nodeId;
+  const node=findNode(data.tree,nodeId);
+  const [selectedFolderId,setSelectedFolderId]=useState(()=>{
+    const path=getPath(data.tree,nodeId);
+    return path&&path.length>0?path[path.length-1].id:"root";
+  });
+  const nodeDescendantIds=new Set(getAllEntries(node||{id:nodeId,type:"entry"}));
+  nodeDescendantIds.add(nodeId);
+  const folders=[];
+  function collectFolders(n,depth=0){if(n.type==="folder"&&!nodeDescendantIds.has(n.id))folders.push({node:n,depth});(n.children||[]).forEach(c=>collectFolders(c,depth+1));}
+  collectFolders(data.tree);
+  const doMove=()=>{
+    if(!node)return;
+    update(prev=>{
+      if(isCopy){
+        const[cloned,idMap]=cloneSubtree(node);
+        const oldEntryIds=getAllEntries(node);
+        const newEntries={...prev.entries};
+        oldEntryIds.forEach(oldId=>{const newId=idMap[oldId];if(prev.entries[oldId])newEntries[newId]={...prev.entries[oldId],id:newId,name:prev.entries[oldId].name+" (copy)"};});
+        return{...prev,tree:updateNodeTree(prev.tree,selectedFolderId,f=>({...f,children:[...(f.children||[]),cloned]})),entries:newEntries};
+      }else{
+        const stripped=removeNodeTree(prev.tree,nodeId);
+        return{...prev,tree:updateNodeTree(stripped,selectedFolderId,f=>({...f,children:[...(f.children||[]),node]}))};
+      }
+    });
+    setModal(null);
+  };
+  return(<div className="modal-overlay" onClick={()=>setModal(null)}>
+    <div className="modal" onClick={e=>e.stopPropagation()}>
+      <h3>{isCopy?"📋 Copy":"📦 Move"} "{node?.name}"</h3>
+      <div style={{fontSize:12,color:"var(--text3)",fontFamily:"IBM Plex Mono,monospace",marginBottom:8}}>SELECT DESTINATION FOLDER:</div>
+      <div className="folder-picker">
+        {folders.map(({node:f,depth})=>(
+          <div key={f.id} className={`fp-row${selectedFolderId===f.id?" selected":""}`} style={{paddingLeft:12+depth*14}} onClick={()=>setSelectedFolderId(f.id)}>
+            <span>{selectedFolderId===f.id?"📂":"📁"}</span><span>{f.name}</span>
+          </div>
+        ))}
+      </div>
+      <div className="modal-btns"><button className="btn btn-ghost" onClick={()=>setModal(null)}>Cancel</button><button className="btn btn-amber" onClick={doMove}>{isCopy?"Copy here":"Move here"}</button></div>
+    </div>
+  </div>);
+}
+
+function ConfirmModal(){
+  const {modal,setModal}=useApp();
+  return(<div className="modal-overlay" onClick={()=>setModal(null)}>
+    <div className="modal" onClick={e=>e.stopPropagation()} style={{maxWidth:340}}>
+      <h3>🗑 Confirm Delete</h3>
+      <p style={{fontSize:14,color:"var(--text)",lineHeight:1.7,marginBottom:18}}>
+        Are you sure you want to delete <strong style={{color:"var(--amber)"}}>{modal.name}</strong>?
+        {modal.isFolder&&<span style={{display:"block",marginTop:6,fontSize:12,color:"var(--text3)"}}>This will also delete all entries inside it.</span>}
+        <span style={{display:"block",marginTop:6,fontSize:12,color:"var(--text3)"}}>You can restore it from Trash.</span>
+      </p>
+      <div className="modal-btns">
+        <button className="btn btn-ghost" onClick={()=>setModal(null)}>Cancel</button>
+        <button style={{background:"var(--red)",color:"#fff",border:"none",padding:"6px 16px",borderRadius:"var(--radius)",fontFamily:"IBM Plex Mono,monospace",fontSize:12,cursor:"pointer"}}
+          onClick={()=>{modal.onConfirm();setModal(null);}}>Delete</button>
+      </div>
+    </div>
+  </div>);
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// SIGN-IN SCREEN
+// ════════════════════════════════════════════════════════════════════════════
+function SignInScreen({onSignedIn=()=>{}}){
+  const [loading,setLoading] = useState(false);
+  const [error,setError]     = useState("");
+
+  const handleSignIn = async () => {
+    setLoading(true); setError("");
+    try {
+      const {auth, GoogleAuthProvider} = window._firebase;
+      const provider = new GoogleAuthProvider();
+      await auth.signInWithPopup(provider);
+      onSignedIn();
+    } catch(e) {
+      if (e.code !== "auth/popup-closed-by-user") setError(e.message);
+      setLoading(false);
+    }
+  };
+
+  return(<div style={{
+    display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",
+    height:"100vh",background:"#0d1117",padding:"40px 24px",gap:0,
+  }}>
+    <div style={{position:"relative",marginBottom:24}}>
+      <div style={{position:"absolute",inset:-30,background:"radial-gradient(circle,rgba(212,160,23,0.18) 0%,transparent 70%)",borderRadius:"50%"}}/>
+      <div style={{fontSize:64,position:"relative"}}>📚</div>
+    </div>
+    <div style={{fontFamily:"Playfair Display,serif",fontSize:36,color:"#d4a017",letterSpacing:2,marginBottom:6}}>MedWiki</div>
+    <div style={{fontFamily:"IBM Plex Mono,monospace",fontSize:12,color:"#4b5563",letterSpacing:3,textTransform:"uppercase",marginBottom:40}}>Medical Knowledge Base</div>
+    <button onClick={handleSignIn} disabled={loading} className="google-btn" style={{width:"100%",maxWidth:300,justifyContent:"center"}}>
+      <img src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/auth/google.svg" alt="G" style={{width:22,height:22}}/>
+      {loading ? "Signing in…" : "Sign in with Google"}
+    </button>
+    {error && <div style={{marginTop:12,color:"#e05c5c",fontSize:12,fontFamily:"IBM Plex Mono,monospace",textAlign:"center",maxWidth:300}}>{error}</div>}
+    <div style={{marginTop:20,fontSize:11,color:"#374151",fontFamily:"IBM Plex Mono,monospace",textAlign:"center",maxWidth:280,lineHeight:1.8}}>
+      Your notes are private and synced across all your devices via your Google account.
+    </div>
+  </div>);
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// APP
+// ════════════════════════════════════════════════════════════════════════════
+// ════════════════════════════════════════════════════════════════════════════
+// PATHOLOGY MODULE — Organs · Diseases · Findings · Diagnostic Explorer
+// Stored separately (users/{uid}/kb/pathdb + device copy) so existing entries are untouched.
+// Relations: Organ → (specimen type) → Disease ⇄ Finding (links carry significance/role) ; Disease → DDx rows ; Disease → Ancillary rows
+// ════════════════════════════════════════════════════════════════════════════
+const PCATS=[["clinical","Clinical"],["laboratory","Laboratory"],["radiological","Radiological"],["gross","Gross"],["microscopic","Microscopic"],["ancillary","Ancillary"],["molecular","Molecular"]];
+const PSIGS=["essential","characteristic","supportive","nonspecific"];
+const PSIGW={essential:5,characteristic:4,supportive:2,nonspecific:1};
+const ORGAN_SECS=[["anatomy","Anatomy"],["location","Location"],["relationships","Relationships"],["comparison","Comparison"],["orientation","Orientation"],["history","Related History"],["specimens","Specimen Types & Procedures"],["grossing","Grossing & Sampling"],["histology","Normal Histology"]];
+const DIS_SECS=[["definition","Definition"],["clinical","Clinical Presentation"],["diagnostic","Diagnostic Approach"],["prognosis","Prognosis"],["gross","Gross Findings"],["micro_dx","Microscopic — Diagnostic Features"],["micro_comp","Microscopic — Complementary Features"],["grading","Grading & Staging"],["ancillary","Stains & Ancillary Studies (notes)"],["algo","Diagnostic Algorithm (text flowchart)"],["molecular","Molecular Findings (notes)"],["reporting","Reporting Requirements"]];
+const pid=()=>Math.random().toString(36).slice(2,10);
+const pn=s=>(s||"").toLowerCase().trim();
+const catLabel=c=>(PCATS.find(x=>x[0]===c)||[0,c])[1];
+
+async function pathLoad(){
+  const u=window._firebase.auth.currentUser; if(!u)return null;
+  let local=null; try{local=JSON.parse(localStorage.getItem("medwiki_path_"+u.uid));}catch(e){}
+  try{
+    const s=await window._firebase.db.collection("users").doc(u.uid).collection("kb").doc("pathdb").get();
+    if(s.exists&&s.data().payload){const r=JSON.parse(s.data().payload); if(!local||(r.updatedAt||0)>=(local.updatedAt||0))return r;}
+  }catch(e){console.warn("pathLoad",e.message);}
+  return local;
+}
+function pathLocal(d){const u=window._firebase.auth.currentUser; try{localStorage.setItem("medwiki_path_"+u.uid,JSON.stringify(d));}catch(e){}}
+async function pathSave(d){
+  const u=window._firebase.auth.currentUser; if(!u)return false;
+  try{await window._firebase.db.collection("users").doc(u.uid).collection("kb").doc("pathdb").set({payload:JSON.stringify(d),updatedAt:d.updatedAt});return true;}catch(e){console.warn("pathSave",e.message);return false;}
+}
+
+function seedDemo(d){
+  const L=(fid,sig,role,neg)=>({fid,sig,role:role||"",neg:!!neg});
+  const F=(id,name,category,description,distinguishing,stains)=>({id,name,category,description:description||"",distinguishing:distinguishing||"",stains:stains||"",demo:true});
+  const findings={
+    f1:F("f1","Papillary nuclear features","microscopic","Enlarged, overlapping nuclei with clearing, irregular contours, grooves and pseudoinclusions.","Required to separate papillary carcinoma from follicular-patterned lesions without these nuclei.","HBME-1, CK19, galectin-3 (supportive only)"),
+    f2:F("f2","Papillary architecture","microscopic","True papillae with fibrovascular cores.","Architecture alone is not enough; correlate with nuclear features.",""),
+    f3:F("f3","Psammoma bodies","microscopic","Concentric laminated calcifications.","",""),
+    f4:F("f4","Follicular growth pattern","microscopic","Follicles of variable size containing colloid.","",""),
+    f5:F("f5","Capsular invasion","microscopic","Tumour penetrating the full thickness of the capsule.","Distinguishes carcinoma from adenoma in an encapsulated follicular-patterned tumour.","Sample the entire capsule"),
+    f6:F("f6","Complete fibrous capsule","gross","Well-circumscribed nodule with intact capsule.","","" ),
+    f7:F("f7","Thyroid nodule","clinical","Palpable or incidental thyroid nodule.","",""),
+    f8:F("f8","BRAF V600E","molecular","Common point mutation in papillary carcinoma.","",""),
+  };
+  const diseases={
+    d1:{id:"d1",demo:true,name:"Papillary thyroid carcinoma",organId:"o1",specimen:"Thyroid lobectomy",category:"Malignant",subcategory:"Follicular-cell derived",
+      sections:{definition:"Malignant epithelial tumour of follicular-cell origin showing the nuclear features of papillary carcinoma.",algo:"Thyroid nodule → look for papillary nuclear features → present: PTC (then subtype/invasion/staging) → absent: consider follicular-patterned lesions (check capsule/vascular invasion)."},
+      links:[L("f1","essential","dx"),L("f2","characteristic","dx"),L("f3","supportive","comp"),L("f8","supportive"),L("f7","nonspecific")],
+      ddx:[{id:pid(),did:"d2",features:"Nuclear features and invasion decide; architecture alone does not.",stains:"HBME-1 / CK19 / galectin-3 (supportive only)"}],
+      ancillary:[{id:pid(),name:"HBME-1, CK19, galectin-3",purpose:"Supports papillary carcinoma; not diagnostic alone."}]},
+    d2:{id:"d2",demo:true,name:"Follicular adenoma",organId:"o1",specimen:"Thyroid lobectomy",category:"Benign",subcategory:"Follicular-cell derived",
+      sections:{definition:"Encapsulated benign follicular-patterned tumour without capsular/vascular invasion or papillary nuclear features."},
+      links:[L("f4","characteristic","dx"),L("f6","supportive"),L("f5","essential","dx",true),L("f1","essential","dx",true),L("f7","nonspecific")],
+      ddx:[{id:pid(),did:"d1",features:"Absence of papillary nuclei; no invasion after complete capsule sampling.",stains:""}],ancillary:[]},
+  };
+  const organs={o1:{id:"o1",demo:true,name:"Thyroid",specTypes:["Thyroid lobectomy"],sections:{location:"Anterior neck, below the cricoid cartilage."}}};
+  return{...d,organs,diseases,findings,seeded:true,updatedAt:Date.now()};
+}
+
+// ── small UI helpers ───────────────────────────────────────────────────────
+function PSec({title,filled,children,open:o=false}){
+  const [open,setOpen]=useState(o);
+  return <div className="p-sec"><div className="p-sec-h" onClick={()=>setOpen(!open)}><span>{open?"▾":"▸"} {title}</span>{filled&&<span className="p-dot">●</span>}</div>{open&&<div className="p-sec-b">{children}</div>}</div>;
+}
+function PTxt({v,on,ph}){return <textarea className="p-ta" value={v||""} placeholder={ph||"Write here…"} rows={Math.min(14,Math.max(3,(v||"").split("\n").length+1))} onChange={e=>on(e.target.value)}/>;}
+const SigBadge=({s,neg})=><span className={"p-sig s-"+s+(neg?" neg":"")}>{neg?"against · ":""}{s}</span>;
+const Demo=()=><span className="p-demo">DEMO</span>;
+
+// ── MODULE ─────────────────────────────────────────────────────────────────
+function PathModule(){
+  const [db,setDb]=useState(null);
+  const [nav,setNav]=useState({tab:"home",id:null});
+  const [q,setQ]=useState("");
+  const [status,setStatus]=useState("");
+  const [recent,setRecent]=useState(()=>{try{return JSON.parse(localStorage.getItem("medwiki_path_recent_"+window._firebase.auth.currentUser.uid))||[];}catch(e){return [];}});
+  const ref=useRef(null),tm=useRef(null);
+  useEffect(()=>{(async()=>{
+    let d=await pathLoad();
+    if(!d||!d.organs)d={organs:{},diseases:{},findings:{},seeded:false};
+    if(!d.diseases)d.diseases={}; if(!d.findings)d.findings={}; if(!d.cases)d.cases={}; if(!d.sheets)d.sheets={}; if(!d.trash)d.trash=[]; if(!d.pinned)d.pinned=[];
+    if(!d.seeded&&!Object.keys(d.organs).length&&!Object.keys(d.diseases).length)d=seedDemo(d);
+    ref.current=d;setDb(d);
+  })();return()=>{if(tm.current&&ref.current){clearTimeout(tm.current);pathSave(ref.current);}};},[]);
+  const upd=fn=>{const n={...fn(ref.current),updatedAt:Date.now()};ref.current=n;setDb(n);pathLocal(n);setStatus("saving");clearTimeout(tm.current);
+    tm.current=setTimeout(async()=>{tm.current=null;const ok=await pathSave(n);setStatus(ok?"saved":"saved on device only");setTimeout(()=>setStatus(""),2500);},600);};
+  const go=(tab,id=null)=>{if(id&&["organ","disease","case"].includes(tab)){const r=[id,...recent.filter(x=>x!==id)].slice(0,6);setRecent(r);try{localStorage.setItem("medwiki_path_recent_"+window._firebase.auth.currentUser.uid,JSON.stringify(r));}catch(e){}}setNav({tab,id});setQ("");const c=document.querySelector(".content");if(c)c.scrollTop=0;};
+  if(!db)return <div className="empty"><p>Loading pathology library…</p></div>;
+
+  // deletes go to Trash; links are cleaned now and re-linked on restore
+  const toTrash=(p,kind,item,extra)=>({...p,trash:[{id:pid(),kind,name:item.name,item,at:Date.now(),...(extra||{})},...(p.trash||[])]});
+  const unpin=(p,id)=>({...p,pinned:(p.pinned||[]).filter(x=>x!==id)});
+  const delFinding=fid=>upd(p=>{const item=p.findings[fid];const f={...p.findings};delete f[fid];const members=[],ds={};Object.values(p.diseases).forEach(d=>{const l=(d.links||[]).find(l=>l.fid===fid);if(l)members.push({did:d.id,link:l});ds[d.id]={...d,links:(d.links||[]).filter(l=>l.fid!==fid)};});return toTrash({...p,findings:f,diseases:ds},"finding",item,{members});});
+  const delDisease=did=>upd(p=>{const item=p.diseases[did];const refs=[],ds={};Object.values(p.diseases).forEach(d=>{if(d.id===did)return;(d.ddx||[]).forEach(r=>{if(r.did===did)refs.push({from:d.id,row:r});});ds[d.id]={...d,ddx:(d.ddx||[]).filter(r=>r.did!==did)};});
+    const caseIds=[],cs={};Object.values(p.cases).forEach(c=>{if(c.diseaseId===did)caseIds.push(c.id);cs[c.id]=c.diseaseId===did?{...c,diseaseId:""}:c;});return toTrash(unpin({...p,diseases:ds,cases:cs},did),"disease",item,{refs,caseIds});});
+  const delOrgan=oid=>upd(p=>{const item=p.organs[oid];const o={...p.organs};delete o[oid];const members=[],ds={};Object.values(p.diseases).forEach(d=>{if(d.organId===oid)members.push(d.id);ds[d.id]=d.organId===oid?{...d,organId:"",specimen:""}:d;});return toTrash(unpin({...p,organs:o,diseases:ds},oid),"organ",item,{members});});
+  const delCase=cid=>upd(p=>{const item=p.cases[cid];const c={...p.cases};delete c[cid];return toTrash(unpin({...p,cases:c},cid),"case",item);});
+  const delSheet=sid=>upd(p=>{const item=p.sheets[sid];const s={...p.sheets};delete s[sid];return toTrash({...p,sheets:s},"sheet",item);});
+  const restore=tid=>upd(p=>{const t=(p.trash||[]).find(x=>x.id===tid);if(!t)return p;const it=t.item;let n={...p,trash:p.trash.filter(x=>x.id!==tid)};
+    if(t.kind==="finding"){n.findings={...n.findings,[it.id]:it};const ds={...n.diseases};(t.members||[]).forEach(m=>{if(ds[m.did]&&!(ds[m.did].links||[]).some(l=>l.fid===it.id))ds[m.did]={...ds[m.did],links:[...(ds[m.did].links||[]),m.link]};});n.diseases=ds;}
+    else if(t.kind==="disease"){const ds={...n.diseases,[it.id]:{...it,links:(it.links||[]).filter(l=>n.findings[l.fid]),ddx:(it.ddx||[]).filter(r=>n.diseases[r.did]),organId:n.organs[it.organId]?it.organId:""}};(t.refs||[]).forEach(r=>{if(ds[r.from])ds[r.from]={...ds[r.from],ddx:[...(ds[r.from].ddx||[]),r.row]};});n.diseases=ds;const cs={...n.cases};(t.caseIds||[]).forEach(id=>{if(cs[id]&&!cs[id].diseaseId)cs[id]={...cs[id],diseaseId:it.id};});n.cases=cs;}
+    else if(t.kind==="organ"){n.organs={...n.organs,[it.id]:it};const ds={...n.diseases};(t.members||[]).forEach(id=>{if(ds[id]&&!ds[id].organId)ds[id]={...ds[id],organId:it.id};});n.diseases=ds;}
+    else if(t.kind==="case")n.cases={...n.cases,[it.id]:it};else if(t.kind==="sheet")n.sheets={...n.sheets,[it.id]:it};
+    return n;});
+  const togglePin=id=>upd(p=>({...p,pinned:(p.pinned||[]).includes(id)?p.pinned.filter(x=>x!==id):[...(p.pinned||[]),id]}));
+  const addOrgan=()=>{const id=pid();upd(p=>({...p,organs:{...p.organs,[id]:{id,name:"New organ",specTypes:[],sections:{}}}}));go("organ",id);};
+  const addDisease=(organId="")=>{const id=pid();upd(p=>({...p,diseases:{...p.diseases,[id]:{id,name:"New disease",organId,specimen:"",category:"",subcategory:"",sections:{},links:[],ddx:[],ancillary:[]}}}));go("disease",id);};
+  const addCase=()=>{const id=pid();upd(p=>({...p,cases:{...p.cases,[id]:{id,name:"New case",date:new Date().toISOString().slice(0,10),diseaseId:"",organId:"",fields:{},blocks:[]}}}));go("case",id);};
+  const addSheet=()=>{const id=pid();upd(p=>({...p,sheets:{...p.sheets,[id]:{id,name:"New sheet",block:{id:pid(),type:"table",content:{headers:["Column 1","Column 2","Column 3"],rows:[["","",""],["","",""]]}}}}}));go("sheet",id);};
+  const addFinding=()=>{const id=pid();upd(p=>({...p,findings:{...p.findings,[id]:{id,name:"New finding",category:"microscopic",description:"",distinguishing:"",stains:""}}}));go("finding",id);};
+  const setO=(id,fn)=>upd(p=>({...p,organs:{...p.organs,[id]:fn(p.organs[id])}}));
+  const setD=(id,fn)=>upd(p=>({...p,diseases:{...p.diseases,[id]:fn(p.diseases[id])}}));
+  const setC=(id,fn)=>upd(p=>({...p,cases:{...p.cases,[id]:fn(p.cases[id])}}));
+  const setS=(id,fn)=>upd(p=>({...p,sheets:{...p.sheets,[id]:fn(p.sheets[id])}}));
+  const setF=(id,fn)=>upd(p=>({...p,findings:{...p.findings,[id]:fn(p.findings[id])}}));
+  const confirmDel=(what,fn)=>{if(window.confirm("Move "+what+" to Trash? You can restore it from the Trash tab."))fn();};
+  const A={db,go,upd,setO,setD,setF,setC,setS,delFinding,delDisease,delOrgan,delCase,delSheet,restore,togglePin,addOrgan,addDisease,addFinding,addCase,addSheet,confirmDel};
+
+  const hasDemo=Object.values(db.organs).concat(Object.values(db.diseases),Object.values(db.findings)).some(x=>x.demo);
+  const removeDemo=()=>{if(!window.confirm("Remove all DEMO entries? Your own entries are kept."))return;
+    upd(p=>{const keep=o=>Object.fromEntries(Object.entries(o).filter(([,v])=>!v.demo));const f=keep(p.findings),dz=keep(p.diseases);
+      const ds={};Object.values(dz).forEach(d=>{ds[d.id]={...d,organId:p.organs[d.organId]?.demo?"":d.organId,links:(d.links||[]).filter(l=>f[l.fid]),ddx:(d.ddx||[]).filter(r=>dz[r.did])};});
+      return{...p,organs:keep(p.organs),diseases:ds,findings:f};});go("organs");};
+
+  // global search
+  const sr=pn(q);let results=[];
+  if(sr){
+    Object.values(db.organs).forEach(o=>{if(pn(o.name+" "+Object.values(o.sections||{}).join(" ")).includes(sr))results.push(["organ",o.id,o.name,"Organ"]);});
+    Object.values(db.diseases).forEach(d=>{if(pn(d.name+" "+d.category+" "+d.subcategory+" "+Object.values(d.sections||{}).join(" ")).includes(sr))results.push(["disease",d.id,d.name,"Disease"]);});
+    Object.values(db.cases).forEach(c=>{if(pn(c.name+" "+Object.values(c.fields||{}).join(" ")).includes(sr))results.push(["case",c.id,c.name,"Case"]);});
+    Object.values(db.sheets).forEach(s=>{if(pn(s.name).includes(sr))results.push(["sheet",s.id,s.name,"Sheet"]);});
+    Object.values(db.findings).forEach(f=>{if(pn(f.name+" "+f.description+" "+f.distinguishing+" "+f.stains).includes(sr))results.push(["finding",f.id,f.name,"Finding · "+catLabel(f.category)]);});
+  }
+  const tabs=[["home","Home"],["organs","Organs"],["diseases","Diseases"],["findings","Findings"],["explorer","Explorer"],["compare","Compare"],["cases","Cases"],["sheets","Sheets"],["trash","Trash"]];
+  const cur={organ:"organs",disease:"diseases",finding:"findings",case:"cases",sheet:"sheets"}[nav.tab]||nav.tab;
+  return <div className="p-root fade-in">
+    <style>{PCSS}</style>
+    <div className="p-bar">
+      <div className="p-tabs">{tabs.map(([t,l])=><button key={t} className={"p-tab"+(cur===t?" on":"")} onClick={()=>go(t)}>{l}{t==="trash"&&(db.trash||[]).length>0?" ("+db.trash.length+")":""}</button>)}</div>
+      <input className="p-search" placeholder="Search organs, diseases, findings…" value={q} onChange={e=>setQ(e.target.value)}/>
+      {status&&<span className="p-status">{status==="saving"?"⏳":"✓"} {status}</span>}
+    </div>
+    {sr?<div className="p-list">{results.length===0&&<div className="p-muted">No matches in stored content.</div>}
+      {results.map(([t,id,n,k])=><div key={t+id} className="p-row" onClick={()=>go(t,id)}><b>{n}</b><span className="p-muted">{k}</span></div>)}</div>
+    :nav.tab==="organs"?<OrganList A={A}/>
+    :nav.tab==="organ"&&db.organs[nav.id]?<OrganView A={A} id={nav.id}/>
+    :nav.tab==="diseases"?<DiseaseList A={A}/>
+    :nav.tab==="disease"&&db.diseases[nav.id]?<DiseaseView A={A} id={nav.id}/>
+    :nav.tab==="findings"?<FindingList A={A}/>
+    :nav.tab==="finding"&&db.findings[nav.id]?<FindingView A={A} id={nav.id}/>
+    :nav.tab==="home"?<HomeTab A={A} recent={recent}/>
+    :nav.tab==="compare"?<CompareP A={A}/>
+    :nav.tab==="cases"?<CaseList A={A}/>
+    :nav.tab==="case"&&db.cases[nav.id]?<CaseView A={A} id={nav.id}/>
+    :nav.tab==="sheets"?<SheetList A={A}/>
+    :nav.tab==="sheet"&&db.sheets[nav.id]?<SheetView A={A} id={nav.id}/>
+    :nav.tab==="trash"?<TrashTab A={A}/>
+    :nav.tab==="explorer"?<Explorer A={A}/>
+    :<div className="p-muted">Item not found. <a className="plink" onClick={()=>go("home")}>Home</a></div>}
+    {hasDemo&&!sr&&<div className="p-foot">Entries marked <Demo/> are demonstration data only. <a className="plink" onClick={removeDemo}>Remove demo entries</a></div>}
+  </div>;
+}
+
+// ── Organs ─────────────────────────────────────────────────────────────────
+function OrganList({A}){const {db,go,addOrgan}=A;const os=Object.values(db.organs).sort((a,b)=>a.name.localeCompare(b.name));
+  return <div><div className="p-head"><h2>Organ Library</h2><button className="btn btn-amber btn-sm" onClick={addOrgan}>+ Organ</button></div>
+    {os.length===0&&<div className="p-muted">No organs yet. Add one to start building your library.</div>}
+    <div className="p-list">{os.map(o=><div key={o.id} className="p-row" onClick={()=>go("organ",o.id)}><b>{o.name}{o.demo&&<> <Demo/></>}</b>
+      <span className="p-muted">{Object.values(db.diseases).filter(d=>d.organId===o.id).length} diseases</span></div>)}</div></div>;}
+
+function OrganView({A,id}){
+  const {db,go,setO,confirmDel,delOrgan,addDisease}=A;const o=db.organs[id];const [st,setSt]=useState("");
+  const ds=Object.values(db.diseases).filter(d=>d.organId===id);
+  const groups={};ds.forEach(d=>{const c=d.category||"Uncategorised",s=d.subcategory||"—";(groups[c]=groups[c]||{});(groups[c][s]=groups[c][s]||[]).push(d);});
+  return <div>
+    <div className="p-head"><input className="p-title" value={o.name} onChange={e=>{const v=e.target.value;setO(id,x=>({...x,name:v}));}}/>{o.demo&&<Demo/>}<PinBtn A={A} id={id}/>
+      <button className="btn btn-ghost btn-sm" style={{color:"var(--red)"}} onClick={()=>confirmDel("this organ",()=>{delOrgan(id);go("organs");})}>🗑</button></div>
+    <PSec title="Specimen types" filled={(o.specTypes||[]).length>0} open>
+      <div className="p-chips">{(o.specTypes||[]).map((s,i)=><span key={i} className="p-chip">{s}<button onClick={()=>setO(id,x=>({...x,specTypes:x.specTypes.filter((_,j)=>j!==i)}))}>✕</button></span>)}</div>
+      <div className="p-inline"><input className="p-in" placeholder="e.g. Biopsy, Lobectomy, Resection" value={st} onChange={e=>setSt(e.target.value)} onKeyDown={e=>{if(e.key==="Enter"&&st.trim()){setO(id,x=>({...x,specTypes:[...(x.specTypes||[]),st.trim()]}));setSt("");}}}/>
+      <button className="btn btn-ghost btn-sm" onClick={()=>{if(st.trim()){setO(id,x=>({...x,specTypes:[...(x.specTypes||[]),st.trim()]}));setSt("");}}}>Add</button></div>
+    </PSec>
+    {ORGAN_SECS.map(([k,l])=><PSec key={k} title={l} filled={!!(o.sections||{})[k]}><PTxt v={(o.sections||{})[k]} on={v=>setO(id,x=>({...x,sections:{...x.sections,[k]:v}}))}/></PSec>)}
+    <PSec title="Tables, mind maps & notes" filled={(o.blocks||[]).length>0}><BlockStack blocks={o.blocks} onChange={b=>setO(id,x=>({...x,blocks:b}))}/></PSec>
+    <PSec title="Disease classification" filled={ds.length>0} open>
+      {Object.keys(groups).sort().map(c=><div key={c}><div className="p-cat">{c}</div>{Object.keys(groups[c]).sort().map(s=><div key={s} style={{marginLeft:12}}>
+        {s!=="—"&&<div className="p-sub">{s}</div>}{groups[c][s].map(d=><div key={d.id} className="p-row" onClick={()=>go("disease",d.id)}><span>{d.name}{d.demo&&<> <Demo/></>}</span><span className="p-muted">{d.specimen}</span></div>)}</div>)}</div>)}
+      {ds.length===0&&<div className="p-muted">No diseases linked to this organ yet.</div>}
+      <button className="btn btn-ghost btn-sm" style={{marginTop:8}} onClick={()=>addDisease(id)}>+ Disease in {o.name}</button>
+    </PSec>
+  </div>;}
+
+// ── Diseases ───────────────────────────────────────────────────────────────
+function DiseaseList({A}){const {db,go,addDisease}=A;const ds=Object.values(db.diseases).sort((a,b)=>a.name.localeCompare(b.name));
+  return <div><div className="p-head"><h2>Disease Library</h2><button className="btn btn-amber btn-sm" onClick={()=>addDisease()}>+ Disease</button></div>
+    {ds.length===0&&<div className="p-muted">No diseases yet.</div>}
+    <div className="p-list">{ds.map(d=><div key={d.id} className="p-row" onClick={()=>go("disease",d.id)}><b>{d.name}{d.demo&&<> <Demo/></>}</b>
+      <span className="p-muted">{db.organs[d.organId]?.name||"no organ"} · {(d.links||[]).length} findings</span></div>)}</div></div>;}
+
+function DiseaseView({A,id}){
+  const {db,go,setD,confirmDel,delDisease,upd}=A;const d=db.diseases[id];const org=db.organs[d.organId];
+  const [nf,setNf]=useState({name:"",cat:"microscopic"});
+  const links=d.links||[];
+  const setLink=(i,patch)=>setD(id,x=>({...x,links:x.links.map((l,j)=>j===i?{...l,...patch}:l)}));
+  const addLink=()=>{const name=nf.name.trim();if(!name)return;
+    let f=Object.values(db.findings).find(x=>pn(x.name)===pn(name));let fid=f?f.id:pid();
+    if(links.some(l=>l.fid===fid)){setNf({...nf,name:""});return;}
+    upd(p=>{const fs=f?p.findings:{...p.findings,[fid]:{id:fid,name,category:nf.cat,description:"",distinguishing:"",stains:""}};
+      return{...p,findings:fs,diseases:{...p.diseases,[id]:{...p.diseases[id],links:[...(p.diseases[id].links||[]),{fid,sig:"supportive",role:(f?f.category:nf.cat)==="microscopic"?"dx":"",neg:false}]}}};});
+    setNf({...nf,name:""});};
+  const lc=cat=>links.map((l,i)=>({l,i,f:db.findings[l.fid]})).filter(x=>x.f&&x.f.category===cat);
+  const others=Object.values(db.diseases).filter(x=>x.id!==id);
+  return <div>
+    <div className="p-head"><input className="p-title" value={d.name} onChange={e=>{const v=e.target.value;setD(id,x=>({...x,name:v}));}}/>{d.demo&&<Demo/>}<PinBtn A={A} id={id}/>
+      <button className="btn btn-ghost btn-sm" style={{color:"var(--red)"}} onClick={()=>confirmDel("this disease",()=>{delDisease(id);go("diseases");})}>🗑</button></div>
+    <div className="p-grid">
+      <label>Organ<select className="p-in" value={d.organId||""} onChange={e=>{const v=e.target.value;setD(id,x=>({...x,organId:v,specimen:""}));}}><option value="">—</option>{Object.values(db.organs).map(o=><option key={o.id} value={o.id}>{o.name}</option>)}</select></label>
+      <label>Specimen type<select className="p-in" value={d.specimen||""} onChange={e=>{const v=e.target.value;setD(id,x=>({...x,specimen:v}));}}><option value="">—</option>{(org?.specTypes||[]).map(s=><option key={s}>{s}</option>)}</select></label>
+      <label>Category<input className="p-in" placeholder="e.g. Benign / Malignant" value={d.category||""} onChange={e=>{const v=e.target.value;setD(id,x=>({...x,category:v}));}}/></label>
+      <label>Subcategory<input className="p-in" value={d.subcategory||""} onChange={e=>{const v=e.target.value;setD(id,x=>({...x,subcategory:v}));}}/></label>
+    </div>
+    {org&&<div className="p-muted" style={{margin:"6px 0"}}>Organ: <a className="plink" onClick={()=>go("organ",org.id)}>{org.name}</a></div>}
+    {DIS_SECS.map(([k,l])=><PSec key={k} title={l} filled={!!(d.sections||{})[k]}><PTxt v={(d.sections||{})[k]} on={v=>setD(id,x=>({...x,sections:{...x.sections,[k]:v}}))}/></PSec>)}
+    <PSec title="Linked findings (feeds Explorer)" filled={links.length>0} open>
+      {PCATS.map(([c,cl])=>{const rows=lc(c);if(!rows.length)return null;return <div key={c}><div className="p-cat">{cl}</div>
+        {rows.map(({l,i,f})=><div key={l.fid} className="p-link">
+          <a className="plink" onClick={()=>go("finding",f.id)}>{f.name}</a>
+          <select className="p-in sm" value={l.sig} onChange={e=>setLink(i,{sig:e.target.value})}>{PSIGS.map(s=><option key={s}>{s}</option>)}</select>
+          {c==="microscopic"&&<select className="p-in sm" value={l.role||"dx"} onChange={e=>setLink(i,{role:e.target.value})}><option value="dx">diagnostic</option><option value="comp">complementary</option></select>}
+          <label className="p-chk"><input type="checkbox" checked={!!l.neg} onChange={e=>setLink(i,{neg:e.target.checked})}/>argues against</label>
+          <button className="list-del" onClick={()=>setD(id,x=>({...x,links:x.links.filter((_,j)=>j!==i)}))}>✕</button></div>)}</div>;})}
+      <div className="p-inline"><input className="p-in" list="pf-list" placeholder="Finding name (existing or new)" value={nf.name} onChange={e=>setNf({...nf,name:e.target.value})}/>
+        <datalist id="pf-list">{Object.values(db.findings).map(f=><option key={f.id} value={f.name}/>)}</datalist>
+        <select className="p-in sm" value={nf.cat} onChange={e=>setNf({...nf,cat:e.target.value})}>{PCATS.map(([c,l])=><option key={c} value={c}>{l}</option>)}</select>
+        <button className="btn btn-ghost btn-sm" onClick={addLink}>Add</button></div>
+      <div className="p-muted">New names create a finding automatically (category applies only to new findings).</div>
+    </PSec>
+    <PSec title="Differential diagnosis table" filled={(d.ddx||[]).length>0}>
+      {(d.ddx||[]).map((r,i)=><div key={r.id} className="p-ddx">
+        <select className="p-in" value={r.did} onChange={e=>{const v=e.target.value;setD(id,x=>({...x,ddx:x.ddx.map((y,j)=>j===i?{...y,did:v}:y)}));}}>{others.map(o=><option key={o.id} value={o.id}>{o.name}</option>)}</select>
+        <textarea className="p-ta" rows={2} placeholder="Distinguishing features" value={r.features||""} onChange={e=>{const v=e.target.value;setD(id,x=>({...x,ddx:x.ddx.map((y,j)=>j===i?{...y,features:v}:y)}));}}/>
+        <input className="p-in" placeholder="Helpful stains / tests" value={r.stains||""} onChange={e=>{const v=e.target.value;setD(id,x=>({...x,ddx:x.ddx.map((y,j)=>j===i?{...y,stains:v}:y)}));}}/>
+        <button className="list-del" onClick={()=>setD(id,x=>({...x,ddx:x.ddx.filter((_,j)=>j!==i)}))}>✕</button></div>)}
+      {others.length===0?<div className="p-muted">Add another disease first.</div>:<button className="btn btn-ghost btn-sm" onClick={()=>setD(id,x=>({...x,ddx:[...(x.ddx||[]),{id:pid(),did:others[0].id,features:"",stains:""}]}))}>+ Differential</button>}
+    </PSec>
+    <PSec title="Stains & ancillary studies (structured)" filled={(d.ancillary||[]).length>0}>
+      {(d.ancillary||[]).map((r,i)=><div key={r.id} className="p-ddx">
+        <input className="p-in" placeholder="Test / stain" value={r.name||""} onChange={e=>{const v=e.target.value;setD(id,x=>({...x,ancillary:x.ancillary.map((y,j)=>j===i?{...y,name:v}:y)}));}}/>
+        <input className="p-in" placeholder="Purpose / interpretation" value={r.purpose||""} onChange={e=>{const v=e.target.value;setD(id,x=>({...x,ancillary:x.ancillary.map((y,j)=>j===i?{...y,purpose:v}:y)}));}}/>
+        <button className="list-del" onClick={()=>setD(id,x=>({...x,ancillary:x.ancillary.filter((_,j)=>j!==i)}))}>✕</button></div>)}
+      <button className="btn btn-ghost btn-sm" onClick={()=>setD(id,x=>({...x,ancillary:[...(x.ancillary||[]),{id:pid(),name:"",purpose:""}]}))}>+ Test</button>
+    </PSec>
+    <PSec title="Tables, mind maps & notes" filled={(d.blocks||[]).length>0} open={(d.blocks||[]).length>0}><BlockStack blocks={d.blocks} onChange={b=>setD(id,x=>({...x,blocks:b}))}/></PSec>
+  </div>;}
+
+// ── Findings ───────────────────────────────────────────────────────────────
+function FindingList({A}){const {db,go,addFinding}=A;const [cat,setCat]=useState("");
+  const fs=Object.values(db.findings).filter(f=>!cat||f.category===cat).sort((a,b)=>a.name.localeCompare(b.name));
+  const count=f=>Object.values(db.diseases).filter(d=>(d.links||[]).some(l=>l.fid===f.id)).length;
+  return <div><div className="p-head"><h2>Findings</h2><button className="btn btn-amber btn-sm" onClick={addFinding}>+ Finding</button></div>
+    <div className="p-chips"><span className={"filter-tag"+(!cat?" active":"")} onClick={()=>setCat("")}>All</span>{PCATS.map(([c,l])=><span key={c} className={"filter-tag"+(cat===c?" active":"")} onClick={()=>setCat(c)}>{l}</span>)}</div>
+    {fs.length===0&&<div className="p-muted">No findings yet. They are created when you link findings inside a disease page.</div>}
+    <div className="p-list">{fs.map(f=><div key={f.id} className="p-row" onClick={()=>go("finding",f.id)}><b>{f.name}{f.demo&&<> <Demo/></>}</b><span className="p-muted">{catLabel(f.category)} · {count(f)} diseases</span></div>)}</div></div>;}
+
+function FindingView({A,id}){
+  const {db,go,setF,delFinding,confirmDel}=A;const f=db.findings[id];
+  const ass=Object.values(db.diseases).map(d=>({d,l:(d.links||[]).find(l=>l.fid===id)})).filter(x=>x.l);
+  return <div>
+    <div className="p-head"><input className="p-title" value={f.name} onChange={e=>{const v=e.target.value;setF(id,x=>({...x,name:v}));}}/>{f.demo&&<Demo/>}
+      <button className="btn btn-ghost btn-sm" style={{color:"var(--red)"}} onClick={()=>confirmDel("this finding (removed from all diseases)",()=>{delFinding(id);go("findings");})}>🗑</button></div>
+    <div className="p-grid"><label>Category<select className="p-in" value={f.category} onChange={e=>{const v=e.target.value;setF(id,x=>({...x,category:v}));}}>{PCATS.map(([c,l])=><option key={c} value={c}>{l}</option>)}</select></label></div>
+    <label className="p-lbl">Description</label><PTxt v={f.description} on={v=>setF(id,x=>({...x,description:v}))}/>
+    <label className="p-lbl">Distinguishing features</label><PTxt v={f.distinguishing} on={v=>setF(id,x=>({...x,distinguishing:v}))} ph="How to tell apart diseases sharing this finding"/>
+    <label className="p-lbl">Associated stains / investigations</label><input className="p-in" value={f.stains||""} onChange={e=>{const v=e.target.value;setF(id,x=>({...x,stains:v}));}}/>
+    <div className="p-cat" style={{marginTop:12}}>Associated diseases</div>
+    {ass.length===0&&<div className="p-muted">Not linked to any disease yet.</div>}
+    {ass.map(({d,l})=><div key={d.id} className="p-row" onClick={()=>go("disease",d.id)}><span>{d.name}</span><SigBadge s={l.sig} neg={l.neg}/></div>)}
+  </div>;}
+
+// ── Diagnostic Explorer ────────────────────────────────────────────────────
+function matchFindings(db,item){
+  const t=pn(item.text);
+  if(item.fid)return db.findings[item.fid]?[item.fid]:[];
+  if(!t)return [];
+  return Object.values(db.findings).filter(f=>(item.cat==="any"||f.category===item.cat)&&(pn(f.name).includes(t)||pn(f.description).includes(t)||(pn(f.name).length>=3&&t.includes(pn(f.name))))).map(f=>f.id);
+}
+function Explorer({A}){
+  const [mode,setMode]=useState("search");
+  return <div><div className="p-head"><h2>Diagnostic Explorer</h2></div>
+    <div className="p-chips">{[["search","Find diagnoses"],["ddx","DDx generator"],["reverse","Disease → findings"]].map(([m,l])=><span key={m} className={"filter-tag"+(mode===m?" active":"")} onClick={()=>setMode(m)}>{l}</span>)}</div>
+    {mode==="search"?<ExpSearch A={A}/>:mode==="ddx"?<ExpDDx A={A}/>:<ExpReverse A={A}/>}
+    <div className="p-muted" style={{marginTop:14}}>Results come only from diseases and findings stored here. Suggestions are possibilities for study, not confirmed diagnoses.</div></div>;}
+
+function ExpSearch({A}){
+  const {db,go}=A;const [items,setItems]=useState([]);const [text,setText]=useState("");const [cat,setCat]=useState("any");
+  const sugg=text.trim()?Object.values(db.findings).filter(f=>(cat==="any"||f.category===cat)&&pn(f.name).includes(pn(text))).slice(0,6):[];
+  const addFree=()=>{if(text.trim()){setItems([...items,{text:text.trim(),cat}]);setText("");}};
+  const matched=new Set();items.forEach(it=>matchFindings(db,it).forEach(x=>matched.add(x)));
+  const res=[];
+  Object.values(db.diseases).forEach(d=>{
+    const links=(d.links||[]).filter(l=>db.findings[l.fid]);let score=0,sup=[],con=[],missing=[];
+    links.forEach(l=>{const hit=matched.has(l.fid);
+      if(l.neg){if(hit)con.push(l);}
+      else if(hit){sup.push(l);score+=PSIGW[l.sig];}
+      else if(l.sig==="essential"||l.sig==="characteristic")missing.push(l);});
+    con.forEach(l=>{score-=PSIGW[l.sig]*1.5;});
+    if(sup.length===0&&con.length===0)return;
+    const essT=links.filter(l=>!l.neg&&l.sig==="essential").length,essM=sup.filter(l=>l.sig==="essential").length;
+    const strong=sup.filter(l=>l.sig==="essential"||l.sig==="characteristic").length;
+    const level=con.some(l=>l.sig==="essential")?"Essential contradicting finding present — unlikely":strong===0?"Insufficient: only supportive/nonspecific matches":essT>0&&essM===essT?"All recorded essential findings matched":"Partial match — essential criteria incomplete";
+    const inv=new Set();(d.ancillary||[]).forEach(a=>a.name&&inv.add(a.name));missing.forEach(l=>{const f=db.findings[l.fid];if(f.stains)inv.add(f.stains);});
+    res.push({d,score,sup,con,missing,level,inv:[...inv]});});
+  res.sort((a,b)=>b.score-a.score);
+  const shown=res.filter(r=>r.score>0||r.con.length);
+  return <div>
+    <div className="p-inline"><select className="p-in sm" value={cat} onChange={e=>setCat(e.target.value)}><option value="any">Any / combined</option>{PCATS.map(([c,l])=><option key={c} value={c}>{l}</option>)}</select>
+      <input className="p-in" placeholder="Type a finding…" value={text} onChange={e=>setText(e.target.value)} onKeyDown={e=>e.key==="Enter"&&addFree()}/>
+      <button className="btn btn-amber btn-sm" onClick={addFree}>Add</button></div>
+    {sugg.length>0&&<div className="p-chips">{sugg.map(f=><span key={f.id} className="p-chip pick" onClick={()=>{setItems([...items,{fid:f.id,text:f.name,cat:f.category}]);setText("");}}>+ {f.name} <i>{catLabel(f.category)}</i></span>)}</div>}
+    <div className="p-chips">{items.map((it,i)=><span key={i} className="p-chip">{it.text}<i>{it.fid?"stored":"free text"}{it.cat!=="any"?" · "+catLabel(it.cat):""}</i><button onClick={()=>setItems(items.filter((_,j)=>j!==i))}>✕</button></span>)}</div>
+    {Object.keys(db.diseases).length===0&&<div className="p-muted">The database has no diseases yet — add some in the Disease Library.</div>}
+    {items.length>0&&matched.size===0&&<div className="p-muted">No stored finding matches your input. Try a shorter term or add the finding to a disease.</div>}
+    {items.length>0&&matched.size>0&&shown.length===0&&<div className="p-muted">Matched findings aren't linked to any disease yet.</div>}
+    {shown.map(r=><div key={r.d.id} className="p-card">
+      <div className="p-card-h"><a className="plink big" onClick={()=>go("disease",r.d.id)}>{r.d.name}</a><span className="p-muted">possible · score {r.score.toFixed(0)}</span></div>
+      <div className={"p-level"+(r.level.startsWith("Insufficient")||r.level.startsWith("Essential contra")?" warn":"")}>{r.level}</div>
+      <div className="p-k">Supporting findings</div>{r.sup.map(l=><div key={l.fid} className="p-li">{db.findings[l.fid].name} <SigBadge s={l.sig}/><i>{catLabel(db.findings[l.fid].category)}</i></div>)}
+      {r.con.length>0&&<><div className="p-k bad">Contradicting findings</div>{r.con.map(l=><div key={l.fid} className="p-li">{db.findings[l.fid].name} <SigBadge s={l.sig} neg/></div>)}</>}
+      {r.missing.length>0&&<><div className="p-k">Missing information that would help</div>{r.missing.map(l=><div key={l.fid} className="p-li">{db.findings[l.fid].name} <SigBadge s={l.sig}/><i>{catLabel(db.findings[l.fid].category)}</i></div>)}</>}
+      {r.inv.length>0&&<><div className="p-k">Investigations / stains to consider</div><div className="p-li">{r.inv.join(" · ")}</div></>}
+    </div>)}
+  </div>;}
+
+function ExpDDx({A}){
+  const {db,go}=A;const [m,setM]=useState("finding");const [text,setText]=useState("");const [did,setDid]=useState("");
+  const ds=Object.values(db.diseases);
+  let body=null;
+  if(m==="finding"&&text.trim()){
+    const fids=matchFindings(db,{text,cat:"any"});const set=new Set(fids);
+    const rows=ds.map(d=>({d,ls:(d.links||[]).filter(l=>set.has(l.fid)&&!l.neg)})).filter(x=>x.ls.length);
+    const ids=new Set(rows.map(r=>r.d.id));
+    body=rows.length===0?<div className="p-muted">No stored disease is linked to a finding matching “{text}”.</div>:
+      <div><div className="p-k">Matching findings: {fids.map(f=>db.findings[f].name).join(", ")}</div>
+      {[...new Set(rows.map(r=>r.d.category||"Uncategorised"))].map(c=><div key={c}><div className="p-cat">{c}</div>
+        {rows.filter(r=>(r.d.category||"Uncategorised")===c).map(({d,ls})=>{const vs=(d.ddx||[]).filter(r=>ids.has(r.did)&&db.diseases[r.did]);
+          const st=new Set();(d.ancillary||[]).forEach(a=>a.name&&st.add(a.name));ls.forEach(l=>{const s=db.findings[l.fid].stains;if(s)st.add(s);});vs.forEach(r=>r.stains&&st.add(r.stains));
+          return <div key={d.id} className="p-card"><div className="p-card-h"><a className="plink big" onClick={()=>go("disease",d.id)}>{d.name}</a><span className="p-muted">{db.organs[d.organId]?.name||""}</span></div>
+            {ls.map(l=><div key={l.fid} className="p-li">{db.findings[l.fid].name} <SigBadge s={l.sig}/>{db.findings[l.fid].distinguishing&&<div className="p-muted">{db.findings[l.fid].distinguishing}</div>}</div>)}
+            {vs.map(r=><div key={r.id} className="p-li"><b>vs {db.diseases[r.did].name}:</b> {r.features||<span className="p-muted">no distinguishing features recorded</span>}</div>)}
+            {st.size>0&&<div className="p-li"><b>Stains / tests:</b> {[...st].join(" · ")}</div>}</div>;})}</div>)}</div>;
+  }
+  if(m==="disease"&&did&&db.diseases[did]){
+    const d=db.diseases[did];const mine=(d.links||[]).filter(l=>!l.neg&&db.findings[l.fid]);const mset=new Set(mine.map(l=>l.fid));
+    const listed={};(d.ddx||[]).forEach(r=>{listed[r.did]={...(listed[r.did]||{}),own:r};});
+    ds.forEach(o=>{if(o.id===did)return;(o.ddx||[]).forEach(r=>{if(r.did===did)listed[o.id]={...(listed[o.id]||{}),back:r};});
+      const shared=(o.links||[]).filter(l=>!l.neg&&mset.has(l.fid));if(shared.length)listed[o.id]={...(listed[o.id]||{}),shared};});
+    const keys=Object.keys(listed).filter(k=>db.diseases[k]);
+    const mol=mine.filter(l=>db.findings[l.fid].category==="molecular");
+    body=<div>{keys.length===0&&<div className="p-muted">No mimickers recorded or inferable yet. Add rows to this disease's differential table or share findings with other diseases.</div>}
+      {keys.map(k=>{const o=db.diseases[k],x=listed[k];const only=(o.links||[]).filter(l=>!l.neg&&!mset.has(l.fid)&&(l.sig==="essential"||l.sig==="characteristic")&&db.findings[l.fid]);
+        const mineOnly=mine.filter(l=>!(o.links||[]).some(y=>y.fid===l.fid&&!y.neg)&&(l.sig==="essential"||l.sig==="characteristic"));
+        const feat=(x.own&&x.own.features)||(x.back&&x.back.features);const stn=[(x.own||{}).stains,(x.back||{}).stains].filter(Boolean);
+        return <div key={k} className="p-card"><div className="p-card-h"><a className="plink big" onClick={()=>go("disease",k)}>{o.name}</a><span className="p-muted">{x.own||x.back?"recorded mimicker":"shares findings"}</span></div>
+          {x.shared&&<div className="p-li"><b>Shared findings:</b> {x.shared.map(l=>db.findings[l.fid].name).join(", ")}</div>}
+          {feat&&<div className="p-li"><b>Distinguishing:</b> {feat}</div>}
+          {mineOnly.length>0&&<div className="p-li"><b>Favours {d.name}:</b> {mineOnly.map(l=>db.findings[l.fid].name).join(", ")}</div>}
+          {only.length>0&&<div className="p-li"><b>Favours {o.name}:</b> {only.map(l=>db.findings[l.fid].name).join(", ")}</div>}
+          {stn.length>0&&<div className="p-li"><b>Stains / tests:</b> {stn.join(" · ")}</div>}</div>;})}
+      {((d.ancillary||[]).length>0||mol.length>0)&&<div className="p-card"><div className="p-k">Ancillary &amp; molecular for {d.name}</div>
+        {(d.ancillary||[]).map(a=><div key={a.id} className="p-li"><b>{a.name}</b> {a.purpose&&"— "+a.purpose}</div>)}
+        {mol.map(l=><div key={l.fid} className="p-li">{db.findings[l.fid].name} <SigBadge s={l.sig}/></div>)}</div>}</div>;
+  }
+  return <div>
+    <div className="p-chips">{[["finding","Start from a finding"],["disease","Start from a disease"]].map(([k,l])=><span key={k} className={"filter-tag"+(m===k?" active":"")} onClick={()=>setM(k)}>{l}</span>)}</div>
+    {m==="finding"?<input className="p-in" list="pf-list2" placeholder="e.g. papillary architecture, necrosis, spindle cells…" value={text} onChange={e=>setText(e.target.value)}/>
+      :<select className="p-in" value={did} onChange={e=>setDid(e.target.value)}><option value="">Select a disease…</option>{ds.map(d=><option key={d.id} value={d.id}>{d.name}</option>)}</select>}
+    <datalist id="pf-list2">{Object.values(db.findings).map(f=><option key={f.id} value={f.name}/>)}</datalist>
+    {body||<div className="p-muted" style={{marginTop:8}}>{ds.length===0?"The database has no diseases yet.":"Choose a finding or disease to begin."}</div>}</div>;}
+
+function ExpReverse({A}){
+  const {db,go}=A;const [did,setDid]=useState("");const d=db.diseases[did];
+  const grp=(cat,role)=>(d.links||[]).filter(l=>db.findings[l.fid]&&db.findings[l.fid].category===cat&&(!role||(l.role||"dx")===role));
+  const blocks=d?[["Clinical",grp("clinical")],["Laboratory",grp("laboratory")],["Radiological",grp("radiological")],["Gross",grp("gross")],["Microscopic — diagnostic",grp("microscopic","dx")],["Microscopic — complementary",grp("microscopic","comp")],["Ancillary studies",grp("ancillary")],["Molecular",grp("molecular")]]:[];
+  return <div><select className="p-in" value={did} onChange={e=>setDid(e.target.value)}><option value="">Select a disease…</option>{Object.values(db.diseases).map(x=><option key={x.id} value={x.id}>{x.name}</option>)}</select>
+    {d&&<div style={{marginTop:8}}><a className="plink" onClick={()=>go("disease",d.id)}>Open full template ▸</a>
+      {blocks.map(([t,rows])=><PSec key={t} title={t+" ("+rows.length+")"} open={rows.length>0}>
+        {rows.length===0&&<div className="p-muted">None recorded.</div>}
+        {rows.map(l=><div key={l.fid} className="p-li"><a className="plink" onClick={()=>go("finding",l.fid)}>{db.findings[l.fid].name}</a> <SigBadge s={l.sig} neg={l.neg}/>{db.findings[l.fid].description&&<div className="p-muted">{db.findings[l.fid].description}</div>}</div>)}
+        {t==="Ancillary studies"&&(d.ancillary||[]).map(a=><div key={a.id} className="p-li"><b>{a.name}</b> {a.purpose&&"— "+a.purpose}</div>)}
+      </PSec>)}</div>}
+    {!d&&<div className="p-muted" style={{marginTop:8}}>{Object.keys(db.diseases).length===0?"The database has no diseases yet.":"Select a disease to see what to look for."}</div>}</div>;}
+
+// ── Blocks: sheet/table, mind map, lists (reuse existing MindMap/ListBlock/TextBlock) ──
+const PBLOCKS=[["table","⊞ Table / sheet"],["mindmap","✦ Mind map"],["bullet","• Bullets"],["numbered","1. Numbered"],["arrow","→ Flow steps"],["check","☑ Checklist"],["text","¶ Text"]];
+const CASE_FIELDS=[["clinical","Clinical features"],["history","History"],["gross","Gross pathology"],["interp","My interpretation"],["micro","Microscopy sign-out"],["notes","Final notes"]];
+
+function SheetBlock({block,onUpdate}){
+  const c=block.content&&block.content.rows?block.content:{headers:["Column 1","Column 2"],rows:[["",""]]};
+  const [msg,setMsg]=useState("");
+  const set=(n,extra)=>onUpdate({...block,...(extra||{}),content:n});
+  const setH=(i,v)=>set({...c,headers:c.headers.map((h,j)=>j===i?v:h)});
+  const setCell=(r,i,v)=>set({...c,rows:c.rows.map((row,k)=>k===r?row.map((x,j)=>j===i?v:x):row)});
+  const addRow=()=>set({...c,rows:[...c.rows,c.headers.map(()=>"")]});
+  const addCol=()=>set({headers:[...c.headers,"Column "+(c.headers.length+1)],rows:c.rows.map(r=>[...r,""])});
+  const delRow=r=>set({...c,rows:c.rows.filter((_,k)=>k!==r)});
+  const delCol=i=>{if(c.headers.length<2)return;set({headers:c.headers.filter((_,j)=>j!==i),rows:c.rows.map(r=>r.filter((_,j)=>j!==i))});};
+  const text=sep=>[c.headers,...c.rows].map(r=>r.map(x=>sep===","?'"'+String(x||"").replace(/"/g,'""')+'"':String(x||"").replace(/[\t\n]/g," ")).join(sep)).join("\n");
+  const copy=async()=>{try{await navigator.clipboard.writeText(text("\t"));setMsg("Copied — paste into Excel/Sheets");}catch(e){setMsg("Copy not available");}setTimeout(()=>setMsg(""),2500);};
+  const dl=()=>{try{const a=document.createElement("a");a.href=URL.createObjectURL(new Blob(["\ufeff"+text(",")],{type:"text/csv;charset=utf-8"}));a.download="sheet.csv";document.body.appendChild(a);a.click();a.remove();}catch(e){setMsg("Download not available");}};
+  const sums=c.headers.map((_,i)=>{const n=c.rows.map(r=>parseFloat(String(r[i]).replace(",","."))).filter(x=>!isNaN(x));return n.length?Math.round(n.reduce((a,b)=>a+b,0)*1000)/1000:"";});
+  return <div className="block-body"><div style={{overflowX:"auto"}}><table className="p-sheet"><thead><tr><th className="rn"></th>
+    {c.headers.map((h,i)=><th key={i}><input className="p-cell h" value={h} onChange={e=>setH(i,e.target.value)}/><button className="p-x" title="Delete column" onClick={()=>delCol(i)}>✕</button></th>)}</tr></thead>
+    <tbody>{c.rows.map((r,k)=><tr key={k}><td className="rn"><button className="p-x" title="Delete row" onClick={()=>delRow(k)}>✕</button></td>
+      {r.map((x,i)=><td key={i}><input className="p-cell" value={x} onChange={e=>setCell(k,i,e.target.value)}/></td>)}</tr>)}
+      {block.sum&&<tr className="sum"><td className="rn">Σ</td>{sums.map((s,i)=><td key={i}>{s}</td>)}</tr>}</tbody></table></div>
+    <div className="p-chips"><span className="filter-tag" onClick={addRow}>+ row</span><span className="filter-tag" onClick={addCol}>+ column</span>
+      <span className={"filter-tag"+(block.sum?" active":"")} onClick={()=>onUpdate({...block,sum:!block.sum})}>Σ sums</span>
+      <span className="filter-tag" onClick={copy}>copy</span><span className="filter-tag" onClick={dl}>.csv</span>{msg&&<span className="p-muted">{msg}</span>}</div></div>;}
+
+function BlockStack({blocks,onChange}){
+  const bs=blocks||[];
+  const mk=t=>t==="table"?{id:uid(),type:"table",content:{headers:["Column 1","Column 2","Column 3"],rows:[["","",""],["","",""]]}}:makeBlock(t);
+  return <div>{bs.map(b=>{const onUpdate=u=>onChange(bs.map(x=>x.id===b.id?u:x));
+    return <div key={b.id} className="block-wrap" style={{marginBottom:8}}>
+      <div className="block-header"><span className="block-badge">{(PBLOCKS.find(x=>x[0]===b.type)||[0,b.type])[1]}</span><button className="list-del" style={{marginLeft:"auto"}} onClick={()=>{if(window.confirm("Delete this block?"))onChange(bs.filter(x=>x.id!==b.id));}}>✕</button></div>
+      {b.type==="text"?<TextBlock block={b} onUpdate={onUpdate}/>:b.type==="mindmap"?<MindMap block={b} onUpdate={onUpdate}/>:b.type==="table"?<SheetBlock block={b} onUpdate={onUpdate}/>:<ListBlock block={b} onUpdate={onUpdate}/>}</div>;})}
+    <div className="p-chips">{PBLOCKS.map(([t,l])=><span key={t} className="filter-tag" onClick={()=>onChange([...bs,mk(t)])}>+ {l}</span>)}</div></div>;}
+
+const PinBtn=({A,id})=>{const on=(A.db.pinned||[]).includes(id);return <button className="btn btn-ghost btn-sm" title="Pin" onClick={()=>A.togglePin(id)}>{on?"★":"☆"}</button>;};
+
+// ── Home ───────────────────────────────────────────────────────────────────
+function HomeTab({A,recent}){
+  const {db,go,addOrgan,addDisease,addCase,addSheet,addFinding}=A;
+  const look=id=>db.diseases[id]?["disease",db.diseases[id].name]:db.organs[id]?["organ",db.organs[id].name]:db.cases[id]?["case",db.cases[id].name]:null;
+  const row=id=>{const x=look(id);return x?<div key={id} className="p-row" onClick={()=>go(x[0],id)}><b>{x[1]}</b><span className="p-muted">{x[0]}</span></div>:null;};
+  const pinned=(db.pinned||[]).map(row).filter(Boolean),rec=(recent||[]).map(row).filter(Boolean);
+  const bare=Object.values(db.diseases).filter(d=>!(d.links||[]).length);
+  const stats=[["Organs","organs",db.organs],["Diseases","diseases",db.diseases],["Findings","findings",db.findings],["Cases","cases",db.cases],["Sheets","sheets",db.sheets]];
+  return <div>
+    <div className="p-stats">{stats.map(([l,t,o])=><div key={t} className="p-stat" onClick={()=>go(t)}><b>{Object.keys(o).length}</b><span>{l}</span></div>)}</div>
+    <div className="p-chips"><span className="filter-tag" onClick={addOrgan}>+ Organ</span><span className="filter-tag" onClick={()=>addDisease()}>+ Disease</span><span className="filter-tag" onClick={addFinding}>+ Finding</span><span className="filter-tag" onClick={addCase}>+ Case</span><span className="filter-tag" onClick={addSheet}>+ Sheet</span><span className="filter-tag" onClick={()=>go("explorer")}>🔎 Explorer</span></div>
+    {pinned.length>0&&<><div className="p-cat">★ Pinned</div>{pinned}</>}
+    {rec.length>0&&<><div className="p-cat">Recent</div>{rec}</>}
+    {bare.length>0&&<><div className="p-cat">Diseases with no linked findings</div><div className="p-muted" style={{marginBottom:6}}>The Explorer cannot find these until findings are linked.</div>{bare.slice(0,8).map(d=><div key={d.id} className="p-row" onClick={()=>go("disease",d.id)}><span>{d.name}</span></div>)}</>}
+  </div>;}
+
+// ── Compare diseases ───────────────────────────────────────────────────────
+function CompareP({A}){
+  const {db,go}=A;const [sel,setSel]=useState([]);
+  const ds=Object.values(db.diseases).sort((a,b)=>a.name.localeCompare(b.name));
+  const tog=id=>setSel(s=>s.includes(id)?s.filter(x=>x!==id):s.length>=4?s:[...s,id]);
+  const cols=sel.map(id=>db.diseases[id]).filter(Boolean);
+  const fl=(d,c)=>(d.links||[]).filter(x=>db.findings[x.fid]&&db.findings[x.fid].category===c).map(x=>(x.neg?"✗ ":"")+db.findings[x.fid].name+" ("+x.sig+")").join("\n");
+  const rows=[["Organ",d=>(db.organs[d.organId]||{}).name||""],["Category",d=>[d.category,d.subcategory].filter(Boolean).join(" › ")],
+    ...DIS_SECS.map(([k,l])=>[l,d=>(d.sections||{})[k]||""]),
+    ...PCATS.map(([c,l])=>[l+" findings",d=>fl(d,c)]),
+    ["Differentials",d=>(d.ddx||[]).filter(r=>db.diseases[r.did]).map(r=>db.diseases[r.did].name+(r.features?": "+r.features:"")).join("\n")]]
+    .filter(([,f])=>cols.some(d=>f(d)));
+  return <div><div className="p-head"><h2>Compare diseases</h2></div>
+    {ds.length<2&&<div className="p-muted">Add at least two diseases to compare them.</div>}
+    <div className="p-chips">{ds.map(d=><span key={d.id} className={"filter-tag"+(sel.includes(d.id)?" active":"")} onClick={()=>tog(d.id)}>{d.name}</span>)}</div>
+    {cols.length>0&&cols.length<2&&<div className="p-muted">Select one more disease (up to 4).</div>}
+    {cols.length>=2&&<div style={{overflowX:"auto"}}><table className="p-cmp"><thead><tr><th></th>{cols.map(d=><th key={d.id}><a className="plink" onClick={()=>go("disease",d.id)}>{d.name}</a></th>)}</tr></thead>
+      <tbody>{rows.map(([l,f])=><tr key={l}><td>{l}</td>{cols.map(d=><td key={d.id}>{f(d)}</td>)}</tr>)}</tbody></table>
+      <div className="p-muted" style={{marginTop:6}}>✗ = argues against the disease. Empty rows are hidden.</div></div>}</div>;}
+
+// ── Cases ──────────────────────────────────────────────────────────────────
+function CaseList({A}){const {db,go,addCase}=A;const cs=Object.values(db.cases).sort((a,b)=>(b.date||"").localeCompare(a.date||""));
+  return <div><div className="p-head"><h2>Case notes</h2><button className="btn btn-amber btn-sm" onClick={addCase}>+ Case</button></div>
+    {cs.length===0&&<div className="p-muted">Log specimens you see, link each to a disease, and keep your own interpretation and sign-out notes.</div>}
+    <div className="p-list">{cs.map(c=><div key={c.id} className="p-row" onClick={()=>go("case",c.id)}><b>{c.name}</b><span className="p-muted">{(db.diseases[c.diseaseId]||{}).name||"no disease"} · {c.date||""}</span></div>)}</div></div>;}
+function CaseView({A,id}){
+  const {db,go,setC,confirmDel,delCase}=A;const c=db.cases[id];const d=db.diseases[c.diseaseId];
+  return <div><div className="p-head"><input className="p-title" value={c.name} onChange={e=>{const v=e.target.value;setC(id,x=>({...x,name:v}));}}/><PinBtn A={A} id={id}/>
+      <button className="btn btn-ghost btn-sm" style={{color:"var(--red)"}} onClick={()=>confirmDel("this case",()=>{delCase(id);go("cases");})}>🗑</button></div>
+    <div className="p-grid">
+      <label>Date<input type="date" className="p-in" value={c.date||""} onChange={e=>{const v=e.target.value;setC(id,x=>({...x,date:v}));}}/></label>
+      <label>Organ<select className="p-in" value={c.organId||""} onChange={e=>{const v=e.target.value;setC(id,x=>({...x,organId:v}));}}><option value="">—</option>{Object.values(db.organs).map(o=><option key={o.id} value={o.id}>{o.name}</option>)}</select></label>
+      <label>Disease (your diagnosis)<select className="p-in" value={c.diseaseId||""} onChange={e=>{const v=e.target.value;setC(id,x=>({...x,diseaseId:v}));}}><option value="">—</option>{Object.values(db.diseases).map(o=><option key={o.id} value={o.id}>{o.name}</option>)}</select></label></div>
+    {d&&<div className="p-muted" style={{margin:"4px 0 8px"}}><a className="plink" onClick={()=>go("disease",d.id)}>Open {d.name} ▸</a></div>}
+    {CASE_FIELDS.map(([k,l])=><PSec key={k} title={l} filled={!!(c.fields||{})[k]} open={!!(c.fields||{})[k]}><PTxt v={(c.fields||{})[k]} on={v=>setC(id,x=>({...x,fields:{...x.fields,[k]:v}}))}/></PSec>)}
+    <PSec title="Tables, mind maps & notes" filled={(c.blocks||[]).length>0} open={(c.blocks||[]).length>0}><BlockStack blocks={c.blocks} onChange={b=>setC(id,x=>({...x,blocks:b}))}/></PSec></div>;}
+
+// ── Sheets ─────────────────────────────────────────────────────────────────
+function SheetList({A}){const {db,go,addSheet}=A;const ss=Object.values(db.sheets).sort((a,b)=>a.name.localeCompare(b.name));
+  return <div><div className="p-head"><h2>Sheets</h2><button className="btn btn-amber btn-sm" onClick={addSheet}>+ Sheet</button></div>
+    {ss.length===0&&<div className="p-muted">Standalone tables: comparisons, grossing checklists, staging tables, anything tabular.</div>}
+    <div className="p-list">{ss.map(s=><div key={s.id} className="p-row" onClick={()=>go("sheet",s.id)}><b>{s.name}</b><span className="p-muted">{(s.block.content.rows||[]).length} rows</span></div>)}</div></div>;}
+function SheetView({A,id}){const {db,go,setS,confirmDel,delSheet}=A;const s=db.sheets[id];
+  return <div><div className="p-head"><input className="p-title" value={s.name} onChange={e=>{const v=e.target.value;setS(id,x=>({...x,name:v}));}}/>
+      <button className="btn btn-ghost btn-sm" style={{color:"var(--red)"}} onClick={()=>confirmDel("this sheet",()=>{delSheet(id);go("sheets");})}>🗑</button></div>
+    <div className="block-wrap"><SheetBlock block={s.block} onUpdate={b=>setS(id,x=>({...x,block:b}))}/></div></div>;}
+
+// ── Trash ──────────────────────────────────────────────────────────────────
+function TrashTab({A}){const {db,upd,restore}=A;const tr=db.trash||[];
+  return <div><div className="p-head"><h2>Trash</h2>{tr.length>0&&<button className="btn btn-ghost btn-sm" onClick={()=>{if(window.confirm("Permanently delete everything in Trash?"))upd(p=>({...p,trash:[]}));}}>Empty</button>}</div>
+    {tr.length===0&&<div className="p-muted">Trash is empty. Deleted organs, diseases, findings, cases and sheets wait here.</div>}
+    {tr.map(t=><div key={t.id} className="p-row" style={{cursor:"default"}}><span><b>{t.name}</b> <span className="p-muted">{t.kind} · {new Date(t.at).toLocaleDateString()}</span></span>
+      <span style={{display:"flex",gap:6}}><button className="btn btn-ghost btn-sm" onClick={()=>restore(t.id)}>Restore</button>
+      <button className="btn btn-ghost btn-sm" style={{color:"var(--red)"}} onClick={()=>{if(window.confirm("Delete permanently?"))upd(p=>({...p,trash:p.trash.filter(x=>x.id!==t.id)}));}}>✕</button></span></div>)}</div>;}
+
+const PCSS=`
+.p-root{max-width:900px;margin:0 auto;}
+.p-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:14px;}
+.p-tabs{display:flex;gap:4px;flex-wrap:wrap;}
+.p-tab{background:none;border:1px solid var(--border);color:var(--text2);border-radius:var(--radius);padding:6px 12px;font-family:'IBM Plex Mono',monospace;font-size:12px;cursor:pointer;}
+.p-tab.on{background:var(--amber-dim);border-color:var(--amber);color:var(--amber2);}
+.p-search,.p-in,.p-ta{background:var(--bg3);border:1px solid var(--border);border-radius:var(--radius);color:var(--text);font-family:'Lora',serif;font-size:14px;padding:7px 10px;outline:none;width:100%;}
+.p-search{flex:1;min-width:180px;width:auto;}
+.p-in:focus,.p-ta:focus,.p-search:focus{border-color:var(--amber);}
+.p-in.sm{width:auto;max-width:150px;padding:5px 8px;font-size:12px;}
+.p-ta{resize:vertical;line-height:1.6;}
+.p-status{font-size:11px;color:var(--text3);font-family:'IBM Plex Mono',monospace;}
+.p-head{display:flex;align-items:center;gap:10px;margin-bottom:12px;}
+.p-head h2{font-family:'Playfair Display',serif;font-size:20px;color:var(--text);flex:1;}
+.p-title{flex:1;background:none;border:none;outline:none;font-family:'Playfair Display',serif;font-size:22px;color:var(--text);min-width:0;}
+.p-list{display:flex;flex-direction:column;gap:6px;}
+.p-row{display:flex;justify-content:space-between;gap:10px;align-items:center;background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:10px 14px;cursor:pointer;font-size:14px;margin-bottom:4px;}
+.p-row:hover{border-color:var(--amber);}
+.p-muted{font-size:12px;color:var(--text3);font-family:'IBM Plex Mono',monospace;line-height:1.5;}
+.p-sec{background:var(--bg2);border:1px solid var(--border);border-radius:8px;margin-bottom:8px;overflow:hidden;}
+.p-sec-h{display:flex;justify-content:space-between;padding:10px 14px;cursor:pointer;background:var(--bg3);font-family:'IBM Plex Mono',monospace;font-size:12px;color:var(--amber2);}
+.p-sec-b{padding:12px 14px;display:flex;flex-direction:column;gap:8px;}
+.p-dot{color:var(--amber);font-size:9px;}
+.p-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:8px;}
+.p-grid label,.p-lbl{display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--text3);font-family:'IBM Plex Mono',monospace;margin-top:6px;}
+.p-inline{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:6px 0;}
+.p-inline .p-in:not(.sm){flex:1;min-width:140px;}
+.p-chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0;}
+.p-chip{background:var(--bg4);border:1px solid var(--border);border-radius:20px;padding:3px 10px;font-size:12px;color:var(--text);display:flex;gap:6px;align-items:center;}
+.p-chip i{font-size:10px;color:var(--text3);font-style:normal;font-family:'IBM Plex Mono',monospace;}
+.p-chip button{background:none;border:none;color:var(--text3);cursor:pointer;font-size:10px;}
+.p-chip.pick{cursor:pointer;border-color:var(--amber);}
+.p-cat{font-family:'Playfair Display',serif;color:var(--amber);font-size:14px;margin:10px 0 4px;}
+.p-sub{font-size:11px;color:var(--text3);font-family:'IBM Plex Mono',monospace;margin:6px 0 3px;}
+.p-link{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:5px 0;border-bottom:1px dashed var(--border);}
+.p-link .plink{flex:1;min-width:120px;}
+.p-chk{display:flex;gap:4px;align-items:center;font-size:11px;color:var(--text2);font-family:'IBM Plex Mono',monospace;}
+.p-ddx{display:flex;flex-direction:column;gap:5px;padding:8px 0;border-bottom:1px dashed var(--border);}
+.plink{color:var(--amber2);cursor:pointer;text-decoration:underline dotted;}
+.plink.big{font-size:15px;font-family:'Playfair Display',serif;text-decoration:none;}
+.p-sig{font-size:10px;font-family:'IBM Plex Mono',monospace;border-radius:10px;padding:1px 7px;border:1px solid var(--border);color:var(--text2);}
+.p-sig.s-essential{border-color:#e05c5c;color:#fca5a5;}.p-sig.s-characteristic{border-color:var(--amber);color:var(--amber2);}
+.p-sig.neg{background:rgba(224,92,92,.15);border-color:var(--red);color:#fca5a5;}
+.p-demo{font-size:9px;font-family:'IBM Plex Mono',monospace;background:var(--amber-dim);color:var(--amber2);border:1px solid var(--amber);border-radius:4px;padding:1px 5px;}
+.p-card{background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin:10px 0;}
+.p-card-h{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:4px;}
+.p-level{font-size:12px;font-family:'IBM Plex Mono',monospace;color:#4ade80;margin-bottom:6px;}.p-level.warn{color:#fb923c;}
+.p-k{font-size:11px;font-family:'IBM Plex Mono',monospace;color:var(--text3);margin:8px 0 3px;text-transform:uppercase;letter-spacing:.06em;}.p-k.bad{color:#fca5a5;}
+.p-li{font-size:13px;line-height:1.6;padding:2px 0;}.p-li i{font-size:10px;color:var(--text3);margin-left:6px;font-style:normal;font-family:'IBM Plex Mono',monospace;}
+.p-tabs{flex-wrap:nowrap;overflow-x:auto;max-width:100%;padding-bottom:2px;}
+.p-tab{white-space:nowrap;}
+.p-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(90px,1fr));gap:8px;margin-bottom:10px;}
+.p-stat{background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:10px;text-align:center;cursor:pointer;display:flex;flex-direction:column;gap:2px;}
+.p-stat b{font-family:'Playfair Display',serif;font-size:22px;color:var(--amber2);}.p-stat span{font-size:11px;color:var(--text3);font-family:'IBM Plex Mono',monospace;}
+.p-sheet{border-collapse:collapse;width:100%;}.p-sheet th,.p-sheet td{border:1px solid var(--border);padding:0;position:relative;}
+.p-sheet th{background:var(--bg4);}.p-sheet .rn{width:26px;min-width:26px;background:var(--bg4);text-align:center;font-size:10px;color:var(--text3);}
+.p-sheet tr.sum td{background:var(--bg4);font-family:'IBM Plex Mono',monospace;font-size:12px;padding:6px 8px;color:var(--amber2);}
+.p-cell{width:100%;min-width:110px;background:none;border:none;outline:none;padding:7px 9px;color:var(--text);font-size:13px;font-family:'Lora',serif;}
+.p-cell.h{color:var(--amber2);font-family:'IBM Plex Mono',monospace;font-size:11px;padding-right:20px;}
+.p-cell:focus{background:var(--amber-dim);}
+.p-x{background:none;border:none;color:var(--text3);cursor:pointer;font-size:9px;padding:2px 4px;}.p-x:hover{color:var(--red);}
+th .p-x{position:absolute;right:0;top:50%;transform:translateY(-50%);}
+.p-cmp{border-collapse:collapse;min-width:100%;font-size:13px;}.p-cmp th,.p-cmp td{border:1px solid var(--border);padding:8px 10px;vertical-align:top;text-align:left;min-width:170px;white-space:pre-wrap;line-height:1.5;}
+.p-cmp th{background:var(--bg3);font-family:'Playfair Display',serif;}.p-cmp td:first-child,.p-cmp th:first-child{min-width:110px;background:var(--bg3);font-family:'IBM Plex Mono',monospace;font-size:11px;color:var(--text2);position:sticky;left:0;}
+.p-foot{margin-top:20px;font-size:12px;color:var(--text3);font-family:'IBM Plex Mono',monospace;}
+`;
+
+function App(){
+  const [user,setUser]           = useState(null);
+  const [data,setData]           = useState(null);
+  const [authReady,setAuthReady] = useState(false);
+  const [isOnline,setIsOnline]   = useState(navigator.onLine);
+  const [saveStatus,setSaveStatus] = useState("");
+
+  const dataRef                  = useRef(null);
+  const [activeId,setActiveId]       = useState(null);
+  const [searchQ,setSearchQ]         = useState("");
+  const [modal,setModal]             = useState(null);
+  const [compareIds,setCompareIds]   = useState([]);
+  const [showCompare,setShowCompare] = useState(false);
+  const [filterTag,setFilterTag]     = useState("");
+  const [view,setView]               = useState("path");
+  const [showOld,setShowOld]         = useState(false);
+  const [sidebarOpen,setSidebarOpen] = useState(()=>window.innerWidth>=800);
+  const [theme,setTheme]             = useState("dark");
+
+  useEffect(()=>{document.documentElement.className=theme==="light"?"light":"";},[theme]);
+
+  // Online/offline detection
+  useEffect(()=>{
+    const on  = ()=>setIsOnline(true);
+    const off = ()=>setIsOnline(false);
+    window.addEventListener("online", on);
+    window.addEventListener("offline", off);
+    return()=>{ window.removeEventListener("online",on); window.removeEventListener("offline",off); };
+  },[]);
+
+  // Refs needed by auth listener and save — must be declared before useEffect
+  const prevSaved = useRef(null);
+
+  // Firebase auth listener
+  useEffect(()=>{
+    const {auth} = window._firebase;
+    const unsub = auth.onAuthStateChanged(async u => {
+      if (u) {
+        const userObj = {uid:u.uid, displayName:u.displayName, email:u.email, photoURL:u.photoURL};
+        setUser(userObj);
+        try {
+          let d;
+        try { d = await fbLoad(u.uid) || {...INITIAL_DATA}; }
+        catch(loadErr) { console.error("fbLoad error:", loadErr); d = {...INITIAL_DATA}; }
+          if (!d.trash)      d.trash      = [];
+          if (!d.templates)  d.templates  = [];
+          if (!d.pinned)     d.pinned     = [];
+          if (!d.recentIds)  d.recentIds  = [];
+          if (!d.snippets)   d.snippets   = {tree:{id:"sroot",name:"Snippets",type:"folder",children:[]},items:{}};
+          if (!d.snippets.items) d.snippets.items = {};
+          if (!d.snippets.tree)  d.snippets.tree  = {id:"sroot",name:"Snippets",type:"folder",children:[]};
+          if (!d.entries)    d.entries    = {};
+          if (!d.globalColumns||!d.globalColumns.length) d.globalColumns = DEFAULT_COLUMNS;
+          prevSaved.current = d;
+          dataRef.current = d;
+          setData(d);
+        } catch(e) {
+          setData({...INITIAL_DATA});
+          dataRef.current = {...INITIAL_DATA};
+        }
+      } else {
+        setUser(null);
+        setData(null);
+      }
+      setAuthReady(true);
+    });
+    return () => unsub();
+  },[]);
+
+  // Save to Firestore (debounced)
+  const saveTimer   = useRef(null);
+
+  const save = useCallback((next, uid)=>{
+    if (!uid) return;
+    clearTimeout(saveTimer.current);
+    setSaveStatus("saving");
+    saveTimer.current = setTimeout(async ()=>{
+      try {
+        const prev = prevSaved.current;
+        const ops  = [];
+
+        // Save meta only if structural data changed
+        const metaKeys = ['tree','globalColumns','trash','templates','pinned','recentIds'];
+        const metaChanged = !prev || metaKeys.some(k => JSON.stringify(next[k]) !== JSON.stringify(prev[k]));
+        if (metaChanged) ops.push(fbSaveMeta(uid, next));
+
+        // Save only changed entries
+        Object.entries(next.entries||{}).forEach(([id, entry]) => {
+          if (!prev?.entries?.[id] || JSON.stringify(prev.entries[id]) !== JSON.stringify(entry)) {
+            ops.push(fbSaveEntry(uid, id, entry));
+          }
+        });
+
+        // Delete removed entries
+        Object.keys(prev?.entries||{}).forEach(id => {
+          if (!next.entries?.[id]) ops.push(fbDeleteEntry(uid, id));
+        });
+
+        await Promise.all(ops);
+        prevSaved.current = next;
+        setSaveStatus("saved");
+        setTimeout(()=>setSaveStatus(""),2000);
+      } catch(e) {
+        console.error("Save error:", e.code, e.message);
+        setSaveStatus("✗ " + (e.code||e.message||"error"));
+        setTimeout(()=>setSaveStatus(""),8000);
+      }
+    }, 800);
+  },[]);
+
+  const update = useCallback(fn=>{
+    setData(prev=>{
+      const next = fn(prev);
+      dataRef.current = next;
+      save(next, user?.uid);
+      return next;
+    });
+  },[save, user]);
+
+  const handleSelectEntry = useCallback(id=>{
+    setCompareIds(prev=>prev.includes(id)?prev.filter(x=>x!==id):[...prev,id]);
+  },[]);
+
+  const openEntry = useCallback(id=>{
+    setActiveId(id);
+    setView("node");
+    setSearchQ("");
+    // Track recent
+    update(prev=>{
+      const recent=[id,...(prev.recentIds||[]).filter(r=>r!==id)].slice(0,5);
+      return{...prev,recentIds:recent};
+    });
+  },[update]);
+
+  const ctx={data,update,dataRef,activeId,setActiveId,searchQ,setSearchQ,modal,setModal,
+    compareIds,setCompareIds,showCompare,setShowCompare,filterTag,setFilterTag,view,setView,handleSelectEntry,openEntry};
+
+  // Loading — waiting for Firebase auth to respond
+  if (!authReady) return(
+    <div style={{display:"flex",alignItems:"center",justifyContent:"center",height:"100vh",background:"#0d1117",flexDirection:"column",gap:16}}>
+      <div style={{fontSize:48}}>📚</div>
+      <div style={{fontFamily:"Playfair Display,serif",fontSize:20,color:"#d4a017"}}>Loading…</div>
+    </div>
+  );
+
+  // Not signed in — show sign-in screen
+  if (!user) return <SignInScreen onSignedIn={()=>{}} />;
+
+  // Signed in but data not loaded yet
+  if (!data) return(
+    <div style={{display:"flex",alignItems:"center",justifyContent:"center",height:"100vh",background:"#0d1117",flexDirection:"column",gap:16}}>
+      <div style={{fontSize:48}}>📚</div>
+      <div style={{fontFamily:"Playfair Display,serif",fontSize:20,color:"#d4a017"}}>Loading your notes…</div>
+    </div>
+  );
+
+  const activeNode=activeId?findNode(data.tree,activeId):null;
+  const path=activeId?getPath(data.tree,activeId):null;
+
+  const renderContent=()=>{
+    if(view==="path")   return <PathModule/>;
+    if(view==="trash")  return <TrashView/>;
+    if(view==="compare")return <CompareView/>;
+    if(view==="tags")   return <TagBrowserView/>;
+    if(view==="snippets") return <SnippetsView/>;
+    if(showCompare)return(<div className="fade-in">
+      <div style={{background:"var(--amber-dim)",border:"1px solid var(--amber)",borderRadius:10,padding:"20px 24px",marginBottom:16}}>
+        <div style={{fontFamily:"Playfair Display,serif",fontSize:17,color:"var(--amber2)",marginBottom:8}}>⚖️ Compare Mode</div>
+        {compareIds.length>0&&<div style={{display:"flex",alignItems:"center",gap:10}}>
+          <span style={{fontFamily:"IBM Plex Mono,monospace",fontSize:12,color:"var(--amber2)"}}>✓ {compareIds.length} selected</span>
+          <button className="btn btn-amber" onClick={()=>setView("compare")}>Compare ▸</button>
+        </div>}
+      </div>
+      <div style={{display:"flex",flexDirection:"column",gap:5}}>
+        {Object.values(data.entries).map(entry=>{const checked=compareIds.includes(entry.id);return(
+          <div key={entry.id} onClick={()=>handleSelectEntry(entry.id)}
+            style={{display:"flex",alignItems:"center",gap:10,background:checked?"var(--amber-dim)":"var(--bg2)",border:`1px solid ${checked?"var(--amber)":"var(--border)"}`,borderRadius:8,padding:"9px 14px",cursor:"pointer",transition:"all .15s"}}>
+            <input type="checkbox" className="entry-select-check" checked={checked} readOnly/>
+            <span style={{fontFamily:"Playfair Display,serif",fontSize:14,color:checked?"var(--amber2)":"var(--text)"}}>{entry.name}</span>
+            <span style={{display:"flex",gap:4,marginLeft:"auto",flexWrap:"wrap"}}>{(entry.colorTags||[]).map(ct=>{const c=COLOR_TAGS.find(x=>x.id===ct.color);return(<span key={ct.id} style={{background:c?c.bg:"var(--bg3)",color:c?c.text:"var(--text)",border:`1px solid ${c?c.text+"44":"var(--border)"}`,borderRadius:20,padding:"2px 8px",fontSize:10,fontFamily:"IBM Plex Mono,monospace"}}>{ct.text||"●"}</span>);})}</span>
+          </div>
+        );})}
+      </div>
+    </div>);
+    if(view==="search"||searchQ.trim())return <SearchView/>;
+    if(!activeId||!activeNode)return <div className="empty fade-in"><div className="empty-icon">🗂️</div><p>Select an item from the sidebar<br/>or search to get started.</p></div>;
+    if(activeNode.type==="folder")return <FolderView node={activeNode}/>;
+    if(activeNode.type==="entry") return <EntryView entryId={activeId}/>;
+  };
+
+  const titleText=view==="path"?"🔬 Pathology Library":view==="trash"?"🗑 Trash":view==="compare"?"Compare Entries":searchQ.trim()?`Search: ${searchQ}`:activeNode?.name||"Knowledge Base";
+
+  return(<Ctx.Provider value={ctx}>
+    <style>{CSS}</style>
+    <div id="app">
+      {sidebarOpen&&<div className="sidebar">
+        <div className="sidebar-header">
+          <div className="sidebar-title">🔬 MedWiki · Pathology</div>
+          <div className="user-row">
+            {user?.photoURL && <img className="user-avatar" src={user.photoURL} alt=""/>}
+            <span title={isOnline?"Online":"Offline"} style={{width:7,height:7,borderRadius:"50%",background:isOnline?"#4c8":"#6b7280",flexShrink:0}}/>
+            <span className="user-name">{user?.displayName||user?.email||""}</span>
+            <button className="signout-btn" onClick={()=>{window._firebase.auth.signOut();}}>Sign out</button>
+          </div>
+        </div>
+        <div className="tree-scroll" style={{padding:8,display:"flex",flexDirection:"column",gap:6}}>
+          <button className={`btn btn-sm ${view==="path"?"btn-amber":"btn-ghost"}`} onClick={()=>{setView("path");setSearchQ("");if(window.innerWidth<800)setSidebarOpen(false);}}>🔬 Pathology library</button>
+          <button className={`btn btn-sm ${view==="snippets"?"btn-amber":"btn-ghost"}`} onClick={()=>{setView("snippets");if(window.innerWidth<800)setSidebarOpen(false);}}>📝 Snippets</button>
+          <button className="btn btn-ghost btn-sm" onClick={()=>setShowOld(v=>!v)}>🗂 Old notes {showOld?"▾":"▸"}</button>
+          {showOld&&<div>
+            <TreeNode node={data.tree} depth={0} parentId="root"/>
+            <button className={`btn btn-sm ${view==="trash"?"btn-amber":"btn-ghost"}`} style={{marginTop:6}} onClick={()=>setView(v=>v==="trash"?"node":"trash")}>🗑 Old trash{(data.trash||[]).length>0?` (${data.trash.length})`:""}</button>
+          </div>}
+        </div>
+        <div className="sidebar-footer">
+          <button className="btn btn-ghost btn-sm" title={theme==="dark"?"Switch to day theme":"Switch to night theme"} onClick={()=>setTheme(t=>t==="dark"?"light":"dark")}>{theme==="dark"?"☀️ Day":"🌙 Night"}</button>
+        </div>
+      </div>}
+      <div className="main">
+        <div className="topbar">
+          <button className="btn btn-ghost btn-sm" onClick={()=>setSidebarOpen(v=>!v)}>{sidebarOpen?"◀":"▶"}</button>
+          <div className="topbar-title">
+            {view==="path"?titleText:activeNode?.type==="entry"
+              ?<input value={activeNode.name} onChange={e=>{const val=e.target.value;update(prev=>({...prev,tree:updateNodeTree(prev.tree,activeId,n=>({...n,name:val})),entries:{...prev.entries,[activeId]:{...prev.entries[activeId],name:val}}}));}}/>
+              :activeNode?.type==="folder"&&activeNode.id!=="root"&&view==="node"
+              ?<input value={activeNode.name} onChange={e=>{const val=e.target.value;update(prev=>({...prev,tree:updateNodeTree(prev.tree,activeId,n=>({...n,name:val}))}));}}/>
+              :titleText}
+          </div>
+          {/* Save indicator */}
+          {saveStatus&&<span style={{fontSize:11,fontFamily:"IBM Plex Mono,monospace",
+            color:saveStatus==="saved"?"#4c8":saveStatus.startsWith("✗")?"#e05c5c":"var(--text3)"}}>
+            {saveStatus==="saving"?"⏳ Saving…":saveStatus}
+          </span>}
+          {activeNode&&activeNode.id!=="root"&&view==="node"&&(()=>{
+            return(<>
+              <button className="btn btn-ghost btn-sm" title="Move to folder" onClick={()=>setModal({type:"move",nodeId:activeNode.id,isCopy:false})}>📦</button>
+              {activeNode.type==="entry"&&<button className="btn btn-ghost btn-sm" title="Copy to folder" onClick={()=>setModal({type:"move",nodeId:activeNode.id,isCopy:true})}>📋</button>}
+              <button className="btn btn-ghost btn-sm" style={{color:"var(--red)",borderColor:"var(--red)",flexShrink:0}} onClick={()=>{
+                const snap=JSON.parse(JSON.stringify(activeNode));
+                setModal({type:"confirm",name:snap.name,isFolder:snap.type==="folder",onConfirm:()=>{
+                  const entryIds=getAllEntries(snap);
+                  update(prev=>{
+                    const entriesCopy={};
+                    entryIds.forEach(id=>{if(prev.entries[id])entriesCopy[id]=prev.entries[id];});
+                    const pp=getPath(prev.tree,snap.id);
+                    const pid=pp&&pp.length>0?pp[pp.length-1].id:"root";
+                    return{...prev,tree:removeNodeTree(prev.tree,snap.id),entries:Object.fromEntries(Object.entries(prev.entries).filter(([id])=>!entryIds.includes(id))),trash:[...(prev.trash||[]),{id:uid(),name:snap.name,deletedAt:Date.now(),subtree:snap,parentId:pid,entries:entriesCopy}]};
+                  });
+                  setActiveId(null);setView("node");
+                }});
+              }}>🗑</button>
+            </>);
+          })()}
+          {view!=="compare"&&activeNode?.type!=="entry"&&view==="node"&&<button className="btn btn-ghost btn-sm" onClick={()=>setModal({type:"addcol"})}>+ Col</button>}
+          {view==="compare"&&<button className="btn btn-ghost btn-sm" onClick={()=>{setCompareIds([]);setShowCompare(false);setView("node");}}>✕ Compare</button>}
+        </div>
+        <div className="content">
+          {path&&view!=="compare"&&view!=="path"&&!searchQ.trim()&&<div className="breadcrumb">
+            {path.map((n,i)=><span key={n.id} onClick={()=>{setActiveId(n.id);setView("node");}}>
+              {n.name}{i<path.length-1&&<span style={{color:"var(--border)"}}> › </span>}
+            </span>)}
+          </div>}
+          {renderContent()}
+        </div>
+      </div>
+    </div>
+    {modal?.type==="add"     &&<AddModal/>}
+    {modal?.type==="rename"  &&<RenameModal/>}
+    {modal?.type==="addcol"    &&<AddColModal/>}
+    {modal?.type==="move"      &&<MoveModal/>}
+    {modal?.type==="confirm"   &&<ConfirmModal/>}
+    {modal?.type==="template"    &&<TemplateModal/>}
+    {modal?.type==="duplicate"   &&<DuplicateModal/>}
+    {modal?.type==="snip_picker" &&<SnippetPickerModal/>}
+  </Ctx.Provider>);
+}
+
+const root = ReactDOM.createRoot(document.getElementById("root"));
+root.render(<App/>);
+</script>
+<script>
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/MedWiki/sw.js");
+}
+</script>
+
+<script>
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/MedWiki/sw.js')
+      .then(r => console.log('SW registered'))
+      .catch(e => console.log('SW failed:', e));
+  });
+}
+</script>
+</body>
+</html>
